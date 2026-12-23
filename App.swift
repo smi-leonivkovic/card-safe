@@ -17,6 +17,7 @@ final class Card: ObservableObject, Identifiable {
     @Published var speed = 0.0
     @Published var problem: String?
     @Published var role = "Wide"
+    @Published var label = ""
     let stopFlag = Flag()
     init(url: URL) { self.url = url }
     var isSafe: Bool { !checking && !copying && problem == nil && !files.isEmpty && open.isEmpty && driveMissing == 0 }
@@ -36,6 +37,7 @@ final class Model: ObservableObject {
     @Published var drives: [URL] = []
     @Published var drive: URL? { didSet { loadCustomers(); if let drive { UserDefaults.standard.set(drive.lastPathComponent, forKey: "drive") } } }
     @Published var customers: [String] = []
+    @Published var cardNames = CardNames.shared.names
     @Published var customer = UserDefaults.standard.string(forKey: "customer") ?? ""
     @Published var event = UserDefaults.standard.string(forKey: "event") ?? ""
     @Published var day = (UserDefaults.standard.object(forKey: "day") as? Date) ?? Folders.eventDay(Date())
@@ -109,6 +111,8 @@ final class Model: ObservableObject {
                 switch result {
                 case .success(let (files, open, missing)):
                     card.files = files; card.open = open; card.driveMissing = missing
+                    if card.label.isEmpty, let known = CardNames.shared.recognise(files) { card.label = known }
+                    if !first || CardNames.shared.recognise(files) == card.label { self.remember(card) }
                     if first { card.role = self.guessRole(files, name: card.name); self.suggestDay(open) }
                 case .failure(let error): card.problem = error.localizedDescription
                 }
@@ -135,7 +139,22 @@ final class Model: ObservableObject {
         return ["Wide", "Tele", "Moving"].first { !taken.contains($0) } ?? "Wide"
     }
 
+    /// Stores the card's name together with the files on it now.
+    func remember(_ card: Card) {
+        let name = Folders.clean(card.label)
+        guard !name.isEmpty, !card.files.isEmpty else { return }
+        if cards.contains(where: { $0 !== card && Folders.clean($0.label) == name }) { return }
+        do { try CardNames.shared.save(name, card.files) } catch { card.problem = "Couldn't save the card name: \(error.localizedDescription)" }
+        cardNames = CardNames.shared.names
+    }
+
     func copy(_ card: Card) {
+        let label = Folders.clean(card.label)
+        if label.isEmpty { return }
+        if cards.contains(where: { $0 !== card && Folders.clean($0.label) == label }) {
+            card.problem = "Another connected card is already called \(label)."
+            return
+        }
         guard ready, let drive, !card.copying else { return }
         // two cards in one folder is fine: same names with other content get a number
         let project = drive.appendingPathComponent(client).appendingPathComponent(self.project)
@@ -154,7 +173,7 @@ final class Model: ObservableObject {
         }
         customer = client
         for (key, value) in ["customer": customer, "event": event, "day": day] as [String: Any] { UserDefaults.standard.set(value, forKey: key) }
-        card.problem = nil; card.copying = true; card.done = 0; card.total = max(1, need); card.speed = 0; card.stopFlag.isSet = false
+        card.problem = nil; remember(card); card.copying = true; card.done = 0; card.total = max(1, need); card.speed = 0; card.stopFlag.isSet = false
         let awake = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiated], reason: "Copying a card")
         DispatchQueue.global(qos: .userInitiated).async {
             var moved: Int64 = 0, shown = Date()
@@ -167,7 +186,7 @@ final class Model: ObservableObject {
                         // never create folders on the system disk when the drive is gone
                         guard Engine.uuid(drive) == driveID, !driveID.isEmpty else { throw CopyError(message: "\(drive.lastPathComponent) is disconnected.") }
                         try Folders.create(project)
-                        try Engine.copy(file, to: folder, cancelled: { card.stopFlag.isSet }) { count in
+                        try Engine.copy(file, to: folder, card: label, cancelled: { card.stopFlag.isSet }) { count in
                             moved += count
                             if Date().timeIntervalSince(shown) > 0.5 {
                                 shown = Date()
@@ -218,12 +237,19 @@ struct CardView: View {
             status
             if let problem = card.problem { Text(problem).foregroundStyle(.red).font(.callout).textSelection(.enabled) }
             HStack {
+                Text("Card").foregroundStyle(.secondary)
+                TextField("Card", text: $card.label, prompt: Text("Name on the sticker, e.g. SD 1")).labelsHidden().disabled(card.copying)
+                    .onSubmit { model.remember(card) }
+                Menu("") { ForEach(model.cardNames, id: \.self) { name in Button(name) { card.label = name; model.remember(card) } } }
+                    .frame(width: 30).disabled(card.copying)
+            }
+            HStack {
                 if card.copying {
                     Button("Stop") { card.stopFlag.isSet = true }
                 } else {
                     if !card.open.isEmpty {
                         Picker("Folder", selection: $card.role) { ForEach(Folders.cameras, id: \.self) { Text($0) } }.frame(width: 170)
-                        Button("Copy \(card.open.count) files") { model.copy(card) }.buttonStyle(.borderedProminent).disabled(!model.ready || card.checking)
+                        Button("Copy \(card.open.count) files") { model.copy(card) }.buttonStyle(.borderedProminent).disabled(!model.ready || card.checking || Folders.clean(card.label).isEmpty)
                     }
                     Spacer()
                     Button("Eject") { model.eject(card.url) }
@@ -255,8 +281,36 @@ struct CardView: View {
     }
 }
 
+struct FindView: View {
+    @Binding var shown: Bool
+    @State var text = ""
+
+    var body: some View {
+        let rows = HistoryRow.search(text)
+        VStack(alignment: .leading, spacing: 10) {
+            TextField("Search", text: $text, prompt: Text("File, event, client or card")).textFieldStyle(.roundedBorder)
+            if rows.isEmpty { Text("Nothing found.").foregroundStyle(.secondary) }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(rows) { row in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(row.file).font(.headline)
+                            Text("Copied from \(row.from)" + (row.copied.map { " on " + $0.formatted(date: .abbreviated, time: .shortened) } ?? ""))
+                            Text(row.now).foregroundStyle(row.now.hasPrefix("Still") ? .green : .secondary)
+                            Text(row.dest).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                        }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack { Spacer(); Button("Done") { shown = false }.keyboardShortcut(.cancelAction) }
+        }
+        .padding(16).frame(width: 460, height: 440)
+    }
+}
+
 struct MainView: View {
     @ObservedObject var model: Model
+    @State var finding = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -280,10 +334,12 @@ struct MainView: View {
             HStack {
                 Text("Cards are only read, never changed.").font(.caption).foregroundStyle(.secondary)
                 Spacer()
+                Button("Find a file…") { finding = true }
                 Button("Quit") { NSApp.terminate(nil) }
             }
         }
         .padding(16).frame(minWidth: 460, minHeight: 420)
+        .sheet(isPresented: $finding) { FindView(shown: $finding) }
     }
 }
 
@@ -318,7 +374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var step = 0
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [model] _ in
             guard let card = model.cards.first(where: { $0.name == cardName }) else { return }
-            if step == 0, !card.checking { model.event = "Test"; model.namedAt = Date(); step = 1 }
+            if step == 0, !card.checking { card.label = "Demo"; model.event = "Test"; model.namedAt = Date(); step = 1 }
             else if step == 1 { picture("1-new"); model.copy(card); step = 2 }
             else if step == 2, card.done > card.total / 3 { picture("2-copying"); step = 3 }
             else if step >= 2, !card.copying, !card.checking { step += 1; if step > 6 { picture("3-done"); NSApp.terminate(nil) } }
@@ -344,7 +400,7 @@ enum Main {
     static func main() {
         let arguments = CommandLine.arguments
         // test entry points: --copy <card> <folder> and --status <card>
-        if arguments.count >= 3, ["--copy", "--status", "--folders"].contains(arguments[1]) { exit(commandLine(arguments)) }
+        if arguments.count >= 3, ["--copy", "--status", "--folders", "--name", "--whois", "--find"].contains(arguments[1]) { exit(commandLine(arguments)) }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
@@ -359,13 +415,19 @@ enum Main {
             print(Folders.client(arguments[2], existing: Array(arguments.dropFirst(5))) + "/" + Folders.event(arguments[4], day: Folders.eventDay(last)))
             return 0
         }
+        if arguments[1] == "--find" {
+            for row in HistoryRow.search(arguments[2]) { print("\(row.file) from \(row.from): \(row.now)") }
+            return 0
+        }
         do {
             let card = URL(fileURLWithPath: arguments[2])
+            if arguments[1] == "--name" { try CardNames.shared.save(arguments[3], try Engine.files(on: card)); return 0 }
+            if arguments[1] == "--whois" { print(CardNames.shared.recognise(try Engine.files(on: card)) ?? "unknown"); return 0 }
             let files = try Engine.files(on: card)
             if arguments[1] == "--copy" {
                 var moved: Int64 = 0
                 for file in files where try Engine.state(of: file) == .new {
-                    try Engine.copy(file, to: URL(fileURLWithPath: arguments[3]), cancelled: { false }) { moved += $0 }
+                    try Engine.copy(file, to: URL(fileURLWithPath: arguments[3]), card: CardNames.shared.recognise(files) ?? "unnamed", cancelled: { false }) { moved += $0 }
                 }
                 print("moved \(moved)")
             }

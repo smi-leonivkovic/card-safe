@@ -16,10 +16,13 @@ want() { [[ "$1" == *"$2"* ]] && echo "ok   $3" || { echo "FAIL $3: got '$1', wa
 want "$("$bin" --status $c)" "card true files 4 new 4 safe 0" "finds footage, skips camera index"
 want "$("$bin" --status /Volumes/CSZOOM)" "card true files 1 new 1" "recognises sound recorder"
 mkdir -p $d/108_PANA; echo other > $d/108_PANA/P1.MOV
+"$bin" --name $c "SD 1"; want "$("$bin" --whois $c)" "SD 1" "recognises a named card"
 want "$("$bin" --copy $c $d)" "new 0 safe 4" "copies and verifies"
 want "$(cat $d/108_PANA/P1.MOV)" "other" "never overwrites"
 cmp $c/DCIM/108_PANA/P1.MOV $d/108_PANA/P1_2.MOV && cmp $c/DCIM/109_PANA/P1.MOV $d/109_PANA/P1.MOV && echo "ok   bytes identical"
 want "$("$bin" --copy $c $d)" "moved 0" "second run copies nothing"
+want "$("$bin" --find P1.MOV)" "P1.MOV from SD 1: Still on card SD 1" "finds the card a file is on"
+want "$(cat /Volumes/CSDRIVE/01_Kunde/x/"Card log.csv")" '"SD 1","108_PANA/P1.MOV","Wide/108_PANA/P1_2.MOV","90000000"' "event folder has a card log"
 rm $d/108_PANA/P1_2.MOV; want "$("$bin" --status $c)" "new 1 safe 3" "deleted copy counts as new"
 printf X | dd of=$c/DCIM/109_PANA/P1.MOV bs=1 seek=0 conv=notrunc 2>/dev/null
 want "$("$bin" --status $c)" "new 2 safe 2" "changed file counts as new"
@@ -34,3 +37,7 @@ want "$(f plutoo.ofc 2026-12-24T03:30:00+01:00 Pacha $have)" "02_Plutoo.ofc/2026
 want "$(f 02_Plutoo.ofc 2026-12-23T23:10:00+01:00 Pacha $have)" "02_Plutoo.ofc/20261223_Pacha" "same folder before midnight"
 want "$(f 'Neuer Kunde' 2026-12-23T15:00:00+01:00 a/b $have)" "04_Neuer Kunde/20261223_a-b" "new client gets the next number"
 want "$(f Erster 2027-01-01T04:00:00+01:00 NYE)" "01_Erster/20261231_NYE" "empty drive, new year's night"
+"$bin" --name $c "SD 1"; mv $c/DCIM/108_PANA/P1.MOV $t/old.MOV; want "$("$bin" --whois $c)" "unknown" "formatted card is not recognised"
+"$bin" --copy $c /Volumes/CSTINY/z/Wide >/dev/null || true; head -c 3000000 /dev/urandom > $c/DCIM/108_PANA/P9.MOV; "$bin" --name $c "SD 1"
+cp $t/old.MOV $c/DCIM/108_PANA/P1.MOV; hdiutil attach -quiet -nobrowse "$t/CSDRIVE.dmg"; "$bin" --copy $c $d >/dev/null; rm $c/DCIM/108_PANA/P1.MOV; "$bin" --name $c "SD 1"
+want "$("$bin" --find 'p1_2 wide')" "P1.MOV from SD 1: Not on any known card" "file is gone after the card was reused"

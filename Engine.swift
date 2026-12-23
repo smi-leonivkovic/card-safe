@@ -14,6 +14,8 @@ struct IndexEntry: Codable {
     let sha256: String
     let dest: String
     let volumeUUID: String
+    var card: String?
+    var copied: Date?
 }
 
 struct CardFile {
@@ -37,10 +39,15 @@ final class CopyIndex {
     private let lock = NSLock()
     private let file: URL
 
-    private init() {
+    static let home: URL = {
         let base = ProcessInfo.processInfo.environment["CARDSAFE_HOME"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Card Safe")
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        return base
+    }()
+
+    private init() {
+        let base = Self.home
         file = base.appendingPathComponent("index.json")
         guard let data = try? Data(contentsOf: file) else { return }
         if let saved = try? JSONDecoder().decode([String: [IndexEntry]].self, from: data) { entries = saved; return }
@@ -51,6 +58,11 @@ final class CopyIndex {
     func find(_ key: String) -> [IndexEntry] {
         lock.lock(); defer { lock.unlock() }
         return entries[key] ?? []
+    }
+
+    func all() -> [(String, IndexEntry)] {
+        lock.lock(); defer { lock.unlock() }
+        return entries.flatMap { key, list in list.map { (key, $0) } }
     }
 
     func add(_ key: String, _ entry: IndexEntry) throws {
@@ -153,29 +165,33 @@ enum Engine {
     }
 
     /// Copies one file, reads the copy back, compares, and only then gives it its final name.
-    static func copy(_ file: CardFile, to folder: URL, cancelled: () -> Bool, progress: (Int64) -> Void) throws {
+    static func copy(_ file: CardFile, to folder: URL, card: String, cancelled: () -> Bool, progress: (Int64) -> Void) throws {
         let fm = FileManager.default
         var target = folder.appendingPathComponent(file.relative)
         try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         func stop() throws { if cancelled() { throw CopyError(message: "Stopped") } }
 
-        if fm.fileExists(atPath: target.path) {
+        // same name already there: identical content is reused, other content is never overwritten
+        let first = target, ext = target.pathExtension
+        var number = 2
+        var source: String?
+        while fm.fileExists(atPath: target.path) {
             if size(target.path) == file.size {
-                let source = try read(file.url.path) { part in try stop(); progress(Int64(part.count) / 2) }
-                let existing = try read(target.path) { part in try stop(); progress(Int64(part.count) / 2) }
-                if source == existing { try record(file, target, source); return }
-                progress(-file.size)
+                let known = try source ?? read(file.url.path) { _ in try stop() }
+                source = known
+                if try read(target.path, each: { _ in try stop() }) == known {
+                    progress(file.size)
+                    try record(file, target, known, card, folder)
+                    return
+                }
             }
-            // same name, other content: never overwrite
-            let name = target.deletingPathExtension().lastPathComponent, ext = target.pathExtension
-            var number = 2
-            repeat {
-                target = target.deletingLastPathComponent().appendingPathComponent("\(name)_\(number)" + (ext.isEmpty ? "" : ".\(ext)"))
-                number += 1
-            } while fm.fileExists(atPath: target.path)
+            target = first.deletingPathExtension().deletingLastPathComponent()
+                .appendingPathComponent("\(first.deletingPathExtension().lastPathComponent)_\(number)" + (ext.isEmpty ? "" : ".\(ext)"))
+            number += 1
         }
 
         let partial = target.path + ".part"
+        var copiedHash = ""
         do {
             let out = try open(partial, O_WRONLY | O_CREAT | O_TRUNC)
             var source = ""
@@ -194,19 +210,21 @@ enum Engine {
                 if fcntl(out, F_FULLFSYNC) != 0, fsync(out) != 0 { throw CopyError(message: "The drive didn't confirm the write.") }
             }
             let copied = try read(partial) { part in try stop(); progress(Int64(part.count) / 2) }
+            copiedHash = copied
             guard copied == source, size(partial) == file.size else { throw CopyError(message: "The copy didn't match the card.") }
             try fm.setAttributes([.modificationDate: file.modified], ofItemAtPath: partial)
             guard rename(partial, target.path) == 0 else { throw CopyError(message: "Couldn't name the finished file.") }
-            try record(file, target, source)
         } catch {
             try? fm.removeItem(atPath: partial)
             throw error
         }
+        try record(file, target, copiedHash, card, folder)
     }
 
-    private static func record(_ file: CardFile, _ target: URL, _ sha: String) throws {
+    private static func record(_ file: CardFile, _ target: URL, _ sha: String, _ card: String, _ folder: URL) throws {
+        try EventLog.add(folder.deletingLastPathComponent(), card: card, file: file, dest: target.path, sha: sha)
         try CopyIndex.shared.add(file.key, IndexEntry(
-            sample: try sample(file.url.path, size: file.size), sha256: sha, dest: target.path, volumeUUID: uuid(target)))
+            sample: try sample(file.url.path, size: file.size), sha256: sha, dest: target.path, volumeUUID: uuid(target), card: card, copied: Date()))
     }
 
     static func isCard(_ url: URL) -> Bool {
