@@ -1,14 +1,15 @@
 # Card Safe
 
-Menu bar app for camera cards. Plug in a card: it shows which files aren't copied yet, copies them to
-`<drive>/<NN_Client>/<yyyyMMdd>_<Event>/<Wide|Tele|Moving|DJI|Audio|Photos>` and says when the card is safe to eject.
+Menu bar app for camera cards. It has no window: the card icon shows and animates the state (scanning, hopping = files to copy,
+filling up = copying, tick = safe, shaking = problem), and a click opens the panel. Plug in a card: it shows which files aren't copied yet, copies them to
+`<drive>/<NN_Client>/<yyyyMMdd>_<Event>/<Wide|Tele|Moving|DJI|Audio|Photos|Misc>` and says when the card is safe to eject.
 
 - A file is safe only after the copy was read back from the drive and its SHA-256 matched the card, and while that copy still exists.
 - It never writes to, deletes from or formats a card, and never overwrites a file (a name clash gets `_2`).
 - If the drive drops out, it retries for a while; pressing Copy again continues where it stopped.
 - The date comes from the recordings; before 8:00 counts as the night before. A new client gets the next number.
 - Give each card a name (sticker). The app knows it again by its footage until the card is formatted. "Find a file…" shows which card a file came from and whether it is still on it; `Card log.csv` in the event folder has the same list.
-- `PRIVATE` camera index files are skipped, media in there (Sony) is not.
+- `PRIVATE` and `MISC` camera index files are skipped, media in there (Sony) is not.
 - Each Mac keeps its own list: `~/Library/Application Support/Card Safe/index.json`.
 
 `./build.sh` builds `build/Card Safe.app`, `./test.sh` tests the copy engine on disk images.

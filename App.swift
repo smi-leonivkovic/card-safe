@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 let gigabytes: (Int64) -> String = { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
@@ -35,19 +36,19 @@ final class Flag {
 final class Model: ObservableObject {
     @Published var cards: [Card] = []
     @Published var drives: [URL] = []
-    @Published var drive: URL? { didSet { loadCustomers(); if let drive { UserDefaults.standard.set(drive.lastPathComponent, forKey: "drive") } } }
+    @Published var drive: URL? { didSet { if drive != oldValue { foldersOf = nil; folders = []; customers = [] }; loadCustomers(); if let drive { UserDefaults.standard.set(drive.lastPathComponent, forKey: "drive") } } }
     @Published var customers: [String] = []
     @Published var cardNames = CardNames.shared.names
     @Published var customer = UserDefaults.standard.string(forKey: "customer") ?? ""
     @Published var event = UserDefaults.standard.string(forKey: "event") ?? ""
     @Published var day = (UserDefaults.standard.object(forKey: "day") as? Date) ?? Folders.eventDay(Date())
     private var folders: [String] = []
-    var onCard: (() -> Void)?
+    @Published private var foldersOf: URL?  // the drive the client folders were read from
     var namedAt: Date?
 
     var client: String { Folders.client(customer, existing: folders) }
     var project: String { Folders.event(event, day: day) }
-    var ready: Bool { drive != nil && !client.isEmpty && !Folders.clean(event).isEmpty }
+    var ready: Bool { drive != nil && foldersOf == drive && !client.isEmpty && !Folders.clean(event).isEmpty }
 
     func start() {
         let center = NSWorkspace.shared.notificationCenter
@@ -83,12 +84,20 @@ final class Model: ObservableObject {
         let fresh = found.filter { url in !cards.contains { $0.url == url } }
         for url in fresh { let card = Card(url: url); cards.append(card); check(card, first: true) }
         for card in cards where !card.copying && !fresh.contains(card.url) { check(card, first: false) }
-        if !fresh.isEmpty { onCard?() }
     }
 
     private func loadCustomers() {
-        folders = drive.flatMap { try? FileManager.default.contentsOfDirectory(atPath: $0.path) }?.filter { !$0.hasPrefix(".") }.sorted() ?? []
-        customers = folders.filter { Folders.number($0).map { $0 < 90 } ?? false }
+        guard let drive else { return }
+        // in the background: a drive that hangs, or macOS asking for permission, must not freeze the app
+        DispatchQueue.global().async {
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: drive.path) else { return }
+            DispatchQueue.main.async {
+                guard self.drive == drive else { return }
+                self.folders = names.filter { !$0.hasPrefix(".") }.sorted()
+                self.customers = self.folders.filter { Folders.number($0).map { $0 < 90 } ?? false }
+                self.foldersOf = drive
+            }
+        }
     }
 
     func check(_ card: Card, first: Bool) {
@@ -210,7 +219,6 @@ final class Model: ObservableObject {
                 if !failures.isEmpty { card.problem = failures.joined(separator: "\n") }
                 self.refresh()
                 NSSound(named: failures.isEmpty ? "Glass" : "Basso")?.play()
-                self.onCard?()
             }
         }
     }
@@ -304,15 +312,20 @@ struct FindView: View {
             }
             HStack { Spacer(); Button("Done") { shown = false }.keyboardShortcut(.cancelAction) }
         }
-        .padding(16).frame(width: 460, height: 440)
     }
 }
 
 struct MainView: View {
     @ObservedObject var model: Model
     @State var finding = false
+    @State var atLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
+        Group { if finding { FindView(shown: $finding) } else { main } }
+            .padding(16).frame(width: 460, height: 560)
+    }
+
+    private var main: some View {
         VStack(alignment: .leading, spacing: 12) {
             Form {
                 Picker("Copy to", selection: $model.drive) {
@@ -332,50 +345,54 @@ struct MainView: View {
             if model.cards.isEmpty { Text("Plug in a card.").foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(20) }
             ScrollView { VStack(spacing: 10) { ForEach(model.cards) { CardView(card: $0, model: model) } } }
             HStack {
-                Text("Cards are only read, never changed.").font(.caption).foregroundStyle(.secondary)
+                Toggle("Open at login", isOn: Binding(get: { atLogin }, set: { on in
+                    try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
+                    atLogin = SMAppService.mainApp.status == .enabled
+                })).font(.caption)
                 Spacer()
                 Button("Find a file…") { finding = true }
                 Button("Quit") { NSApp.terminate(nil) }
             }
         }
-        .padding(16).frame(minWidth: 460, minHeight: 420)
-        .sheet(isPresented: $finding) { FindView(shown: $finding) }
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = Model()
     var item: NSStatusItem!
-    var window: NSWindow!
+    let popover = NSPopover()
+    private var state = CardIcon.State.empty
+    private var since = Date()
+    private var frames: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "sdcard", accessibilityDescription: "Card Safe")
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.imagePosition = .imageLeading
+        item.button?.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)  // the icon must not jitter
         item.button?.target = self
         item.button?.action = #selector(toggle)
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 560), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        window.title = "Card Safe"
-        window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: MainView(model: model))
-        window.center()
-        model.onCard = { [weak self] in self?.show() }
+        popover.behavior = .transient
+        popover.contentSize = NSSize(width: 460, height: 560)
+        popover.contentViewController = NSHostingController(rootView: MainView(model: model))
         model.start()
-        show()
-        if let flag = CommandLine.arguments.firstIndex(of: "--demo") { demo(CommandLine.arguments[flag + 1], CommandLine.arguments[flag + 2]) }
+        updateIcon()
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.updateIcon() }
+        RunLoop.main.add(timer, forMode: .common)
+        if let flag = CommandLine.arguments.firstIndex(of: "--demo") { demo(CommandLine.arguments[flag + 1], CommandLine.arguments[flag + 2]); DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.show() } }
     }
 
     /// Test mode: copies the card with the given name through the real window and saves pictures of it.
     private func demo(_ cardName: String, _ folder: String) {
         func picture(_ name: String) {
-            guard let view = window.contentView, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+            guard let view = popover.contentViewController?.view, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
             view.cacheDisplay(in: view.bounds, to: bitmap)
             try? bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(folder)/\(name).png"))
         }
         var step = 0
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [model] _ in
             guard let card = model.cards.first(where: { $0.name == cardName }) else { return }
-            if step == 0, !card.checking { card.label = "Demo"; model.event = "Test"; model.namedAt = Date(); step = 1 }
-            else if step == 1 { picture("1-new"); model.copy(card); step = 2 }
+            if step == 0, !card.checking { card.label = "Demo"; model.event = "Test"; model.namedAt = Date(); picture("0-start"); step = 1 }
+            else if step == 1, model.ready { picture("1-new"); model.copy(card); step = 2 }
             else if step == 2, card.done > card.total / 3 { picture("2-copying"); step = 3 }
             else if step >= 2, !card.copying, !card.checking { step += 1; if step > 6 { picture("3-done"); NSApp.terminate(nil) } }
         }
@@ -391,8 +408,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return alert.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
     }
 
-    @objc func toggle() { window.isVisible && NSApp.isActive ? window.orderOut(nil) : show() }
-    func show() { NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil) }
+    /// The menu bar tells the state. The panel never opens by itself, only on a click.
+    private func updateIcon() {
+        let cards = model.cards, copying = cards.filter(\.copying)
+        var now = CardIcon.State.empty, tip = "Card Safe", text = ""
+        if cards.contains(where: { $0.problem != nil }) {
+            now = .problem; tip = "A card has a problem. Click to see it."
+        } else if !copying.isEmpty {
+            now = .copying; tip = "Copying"
+        } else if cards.contains(where: \.checking) {
+            now = .checking; tip = "Looking for files that aren't copied yet"
+        } else if cards.contains(where: { !$0.open.isEmpty || $0.driveMissing > 0 }) {
+            now = .waiting; tip = "A card has files that aren't safe yet"
+        } else if cards.contains(where: \.isSafe) {
+            now = .safe; tip = "Everything is copied. Safe to eject."
+        }
+        let done = copying.reduce(0.0) { $0 + Double(max(0, $1.done)) }, total = copying.reduce(0.0) { $0 + Double($1.total) }
+        let progress = total > 0 ? done / total : 0
+        if !copying.isEmpty { text = " \(Int(min(99, progress * 100)))%" }
+        if now != state { state = now; since = Date() }
+
+        var age = Date().timeIntervalSince(since)
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { age = now == .copying ? 0.6 : 5 }
+        let moving = CardIcon.moves(now, age: age) && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        item.button?.image = CardIcon.image(now, age: age, progress: progress)
+        if item.button?.title != text { item.button?.title = text }
+        if item.button?.toolTip != tip { item.button?.toolTip = tip; item.button?.setAccessibilityLabel(tip) }
+
+        // extra frames only while something moves
+        if moving, frames == nil {
+            let timer = Timer(timeInterval: 1 / 15, repeats: true) { [weak self] _ in self?.updateIcon() }
+            RunLoop.main.add(timer, forMode: .common); frames = timer
+        } else if !moving { frames?.invalidate(); frames = nil }
+    }
+
+    @objc func toggle() { popover.isShown ? popover.performClose(nil) : show() }
+    func show() {
+        guard let button = item.button, !popover.isShown else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+    }
 }
 
 @main
@@ -401,6 +457,7 @@ enum Main {
         let arguments = CommandLine.arguments
         // test entry points: --copy <card> <folder> and --status <card>
         if arguments.count >= 3, ["--copy", "--status", "--folders", "--name", "--whois", "--find"].contains(arguments[1]) { exit(commandLine(arguments)) }
+        if arguments.count == 3, arguments[1] == "--icons" { do { try CardIcon.sheet(to: arguments[2]); exit(0) } catch { print(error); exit(1) } }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate

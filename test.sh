@@ -10,7 +10,7 @@ mk CSCARD 300m ExFAT; mk CSZOOM 60m ExFAT; mk CSDRIVE 500m APFS; mk CSTINY 20m E
 c=/Volumes/CSCARD; d=/Volumes/CSDRIVE/01_Kunde/x/Wide
 mkdir -p $c/DCIM/108_PANA $c/DCIM/109_PANA $c/PRIVATE/PANA_GRP $c/PRIVATE/M4ROOT/CLIP /Volumes/CSZOOM/261223_1
 head -c 90000000 /dev/urandom > $c/DCIM/108_PANA/P1.MOV; head -c 777 /dev/urandom > $c/DCIM/109_PANA/P1.MOV; : > $c/DCIM/108_PANA/EMPTY.MOV
-echo idx > $c/PRIVATE/PANA_GRP/FILEINFO.TBL; head -c 5000 /dev/urandom > $c/PRIVATE/M4ROOT/CLIP/C1.MP4
+mkdir $c/MISC; echo db > $c/MISC/AC006.db; echo idx > $c/PRIVATE/PANA_GRP/FILEINFO.TBL; head -c 5000 /dev/urandom > $c/PRIVATE/M4ROOT/CLIP/C1.MP4
 head -c 9000000 /dev/urandom > /Volumes/CSZOOM/261223_1/a.WAV
 want() { [[ "$1" == *"$2"* ]] && echo "ok   $3" || { echo "FAIL $3: got '$1', want '$2'"; exit 1; } }
 want "$("$bin" --status $c)" "card true files 4 new 4 safe 0" "finds footage, skips camera index"

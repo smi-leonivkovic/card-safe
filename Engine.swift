@@ -90,8 +90,8 @@ enum Engine {
             guard values.isRegularFile == true else { continue }
             var relative = String(url.standardizedFileURL.path.dropFirst(base.count))
             while relative.hasPrefix("/") { relative.removeFirst() }
-            // the camera's own index files; Sony keeps its clips in PRIVATE, so media there still counts
-            if relative.uppercased().hasPrefix("PRIVATE/"), !mediaExtensions.contains(url.pathExtension.lowercased()) { continue }
+            // the camera's own index files (DJI: MISC); Sony keeps its clips in PRIVATE, so media there still counts
+            if ["PRIVATE/", "MISC/"].contains(where: relative.uppercased().hasPrefix), !mediaExtensions.contains(url.pathExtension.lowercased()) { continue }
             if relative.hasPrefix("DCIM/") { relative.removeFirst(5) }
             found.append(CardFile(url: url, relative: relative, size: Int64(values.fileSize ?? 0),
                                   modified: values.contentModificationDate ?? Date()))

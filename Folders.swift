@@ -1,8 +1,8 @@
 import Foundation
 
-// <drive>/<NN_Client>/<yyyyMMdd>_<Event>/<Wide|Tele|Moving|DJI|Audio|Photos>
+// <drive>/<NN_Client>/<yyyyMMdd>_<Event>/<Wide|Tele|Moving|DJI|Audio|Photos|Misc>
 enum Folders {
-    static let cameras = ["Wide", "Tele", "Moving", "DJI", "Audio", "Photos"]
+    static let cameras = ["Wide", "Tele", "Moving", "DJI", "Audio", "Photos", "Misc"]
     static let extra = ["Exports"]
 
     static func clean(_ text: String) -> String {
