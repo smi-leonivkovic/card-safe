@@ -13,3 +13,20 @@ Menu bar app for camera cards. Plug in a card: it shows which files aren't copie
 
 `./build.sh` builds `build/Card Safe.app`, `./test.sh` tests the copy engine on disk images.
 `CardSafe --demo <card> <folder>` copies a card through the window and saves pictures (tests only).
+
+## Install (for an agent)
+
+Needs an Apple silicon Mac with macOS 14 or newer and `gh` signed in to an account that can read this repo.
+
+```sh
+d=$(mktemp -d)
+gh release download --repo smi-leonivkovic/card-safe --pattern Card-Safe.zip --dir "$d"
+osascript -e 'quit app "Card Safe"' 2>/dev/null || true
+mkdir -p ~/Applications
+ditto -x -k "$d/Card-Safe.zip" ~/Applications
+codesign -v ~/Applications/"Card Safe.app" && open ~/Applications/"Card Safe.app"
+```
+
+The same commands update an installed copy. Don't quit the app while a card is being copied.
+The user has to click Allow when macOS asks about removable volumes. If the release can't be used,
+clone the repo and run `./build.sh` (needs the Xcode Command Line Tools), then copy `build/Card Safe.app` to `~/Applications`.
