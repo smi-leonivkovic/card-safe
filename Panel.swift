@@ -114,6 +114,9 @@ struct CardTile: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.primary.opacity(0.07)))
+        .scaleEffect(card.landed ? 1 : 0.85, anchor: .top)
+        .offset(y: card.landed ? 0 : -46)
+        .opacity(card.landed ? 1 : 0)
     }
 
     private func button(_ symbol: String, _ help: String, _ action: @escaping () -> Void) -> some View {
@@ -201,6 +204,7 @@ struct FindView: View {
 struct MainView: View {
     @ObservedObject var model: Model
     @State var finding = false
+    @AppStorage("openOnCard") var openOnCard = true
     @State var atLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
@@ -226,6 +230,7 @@ struct MainView: View {
             Menu {
                 Button("Find a file…") { finding = true }
                 ForEach(model.places) { place in Button("\(place.name) folder…") { place.choose() } }
+                Toggle("Open when a card is plugged in", isOn: $openOnCard)
                 Toggle("Open at login", isOn: Binding(get: { atLogin }, set: { on in
                     try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
                     atLogin = SMAppService.mainApp.status == .enabled

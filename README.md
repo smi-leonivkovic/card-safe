@@ -1,7 +1,7 @@
 # Card Safe
 
 Menu bar app for camera cards. It has no window: the card icon shows and animates the state (scanning, hopping = files to copy,
-filling up = copying, tick = safe, shaking = problem), and a click opens the panel. Plug in a card: it shows which files aren't copied yet, copies them to
+filling up = copying, tick = safe, shaking = problem), and a click opens the panel. Plug in a card: the panel opens by itself (can be switched off in the ⋯ menu) and shows which files aren't copied yet, copies them to
 `<drive>/<NN_Client>/<yyyyMMdd>_<Event>/<Wide|Tele|Moving|DJI|Audio|Photos|Misc>` and says when the card is safe to eject.
 
 - A file is safe only after the copy was read back from the drive and its SHA-256 matched the card, and while that copy still exists.

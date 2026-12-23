@@ -19,6 +19,8 @@ final class Card: ObservableObject, Identifiable {
     @Published var problem: String?
     @Published var role = "Wide"
     @Published var label = ""
+    @Published var landed = true  // false until a card that was just plugged in drops into the panel
+    let born = Date()
     let stopFlag = Flag()
     init(url: URL) { self.url = url }
     var isSafe: Bool { !checking && !copying && problem == nil && !files.isEmpty && open.isEmpty && driveMissing == 0 }
@@ -54,6 +56,15 @@ final class Model: ObservableObject {
     private let busy = Flag()  // a card is being copied: backups wait
     lazy var places = [Place(.nas) { [busy] in busy.isSet }, Place(.drive) { [busy] in busy.isSet }]
     private var watching: [String: AnyCancellable] = [:]
+    private var started = false
+    var onArrival: () -> Void = {}
+
+    /// Lets newly plugged in cards drop into place, one after the other.
+    func land() {
+        for (index, card) in cards.filter({ !$0.landed }).enumerated() {
+            withAnimation(.spring(duration: 0.55, bounce: 0.35).delay(0.2 + Double(index) * 0.12)) { card.landed = true }
+        }
+    }
 
     var client: String { Folders.client(customer, existing: folders) }
     var project: String { Folders.event(event, day: day) }
@@ -106,7 +117,7 @@ final class Model: ObservableObject {
         }
     }
 
-    private func update(_ found: [URL], _ drives: [URL]) {
+    fileprivate func update(_ found: [URL], _ drives: [URL]) {
         cards.removeAll { card in !card.copying && !found.contains(card.url) }
         self.drives = drives
         loadCustomers()
@@ -115,12 +126,16 @@ final class Model: ObservableObject {
             drive = drives.first { $0.lastPathComponent == saved } ?? drives.first { $0.lastPathComponent.contains("Enclosure") } ?? drives.first
         }
         let fresh = found.filter { url in !cards.contains { $0.url == url } }
-        for url in fresh { 
+        let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        for url in fresh {
             let card = Card(url: url)
+            card.landed = !started || still
             watching[card.id] = card.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             cards.append(card); check(card, first: true)
         }
         for card in cards where !card.copying && !fresh.contains(card.url) { check(card, first: false) }
+        if started, !fresh.isEmpty { onArrival() }
+        started = true
     }
 
     private func loadCustomers() {
@@ -270,10 +285,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let panel = NSHostingController(rootView: MainView(model: model))
         panel.sizingOptions = .preferredContentSize  // the panel is as tall as its content
         popover.contentViewController = panel
+        model.onArrival = { [weak self] in self?.cardArrived() }
+        // the panel opened itself without taking the keyboard, so a click elsewhere has to close it here
+        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in self?.popover.performClose(nil) }
         model.start()
         updateIcon()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.updateIcon() }
         RunLoop.main.add(timer, forMode: .common)
+        // test mode: pretends that the given folders were just plugged in as cards
+        if let flag = CommandLine.arguments.firstIndex(of: "--arrive") {
+            model.update([], [])
+            let cards = CommandLine.arguments.dropFirst(flag + 1).map { URL(fileURLWithPath: $0) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.model.update(cards, []) }
+        }
         if let flag = CommandLine.arguments.firstIndex(of: "--demo") { demo(CommandLine.arguments[flag + 1]); DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.show() } }
     }
 
@@ -302,7 +326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return alert.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
     }
 
-    /// The menu bar tells the state. The panel never opens by itself, only on a click.
+    /// The menu bar tells the state. The panel opens on a click, or when a card is plugged in.
     private func updateIcon() {
         let cards = model.cards, copying = cards.filter(\.copying), states = cards.map(\.state)
         var tip = "Card Safe", text = ""
@@ -322,9 +346,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         })
         // two small cards at most, cards with footage first: macOS hides an icon that gets too wide
         let icons = (cards.filter { $0.state != .empty } + cards.filter { $0.state == .empty }).prefix(2).map { card in
-            CardIcon.Look(state: card.state, age: still ? (card.copying ? 0.6 : 5) : Date().timeIntervalSince(shown[card.id]!.since), progress: card.progress)
+            CardIcon.Look(state: card.state, age: still ? (card.copying ? 0.6 : 5) : Date().timeIntervalSince(shown[card.id]!.since), progress: card.progress,
+                          arrival: still ? 5 : Date().timeIntervalSince(card.born))
         }
-        let moving = !still && icons.contains { CardIcon.moves($0.state, age: $0.age) }
+        let moving = !still && icons.contains { CardIcon.moves($0.state, age: $0.age) || $0.arrival < CardIcon.dropTime }
         item.button?.image = CardIcon.image(icons.isEmpty ? [CardIcon.Look(state: .empty)] : Array(icons))
         if item.button?.title != text { item.button?.title = text }
         if item.button?.toolTip != tip { item.button?.toolTip = tip; item.button?.setAccessibilityLabel(tip) }
@@ -337,6 +362,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func toggle() { popover.isShown ? popover.performClose(nil) : show() }
+
+    /// Opens the panel for a new card, but leaves the keyboard with the app in use.
+    private func cardArrived() {
+        updateIcon()
+        guard UserDefaults.standard.object(forKey: "openOnCard") as? Bool ?? true else { model.land(); return }
+        if let button = item.button, !popover.isShown {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.orderFrontRegardless()
+            popover.contentViewController?.view.window?.makeFirstResponder(nil)  // no field may be overwritten by accident
+        }
+        model.land()
+    }
+
     func show() {
         guard let button = item.button, !popover.isShown else { return }
         NSApp.activate(ignoringOtherApps: true)

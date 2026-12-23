@@ -15,7 +15,8 @@ enum CardIcon {
         }
     }
 
-    struct Look { var state: State; var age = 5.0; var progress = 0.0 }
+    struct Look { var state: State; var age = 5.0; var progress = 0.0; var arrival = 5.0 }
+    static let dropTime = 0.5
 
     /// One card per look, side by side.
     static func image(_ looks: [Look]) -> NSImage {
@@ -25,6 +26,10 @@ enum CardIcon {
                 context.saveGState()
                 context.translateBy(x: Double(index) * 13, y: 0)
                 context.beginTransparencyLayer(auxiliaryInfo: nil)
+                if look.arrival < dropTime {  // a new card falls in from the top and bounces once
+                    let t = look.arrival / dropTime
+                    context.translateBy(x: 0, y: t < 0.55 ? 18 * (1 - pow(t / 0.55, 2)) : 3 * sin((t - 0.55) / 0.45 * .pi))
+                }
                 draw(look.state, look.age, look.progress, context)
                 context.endTransparencyLayer()
                 context.restoreGState()
