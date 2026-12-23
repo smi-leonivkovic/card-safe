@@ -73,7 +73,16 @@ final class CopyIndex {
     }
 }
 
+/// File names being written right now, so two cards copied at once can never write to the same file.
+private final class Claims {
+    private let lock = NSLock()
+    private var paths: Set<String> = []
+    func take(_ path: String) -> Bool { lock.lock(); defer { lock.unlock() }; return paths.insert(path.lowercased()).inserted }
+    func free(_ path: String) { lock.lock(); defer { lock.unlock() }; paths.remove(path.lowercased()) }
+}
+
 enum Engine {
+    private static let claims = Claims()
     static let chunk = 8 << 20
 
     static func files(on root: URL) throws -> [CardFile] {
@@ -175,8 +184,10 @@ enum Engine {
         let first = target, ext = target.pathExtension
         var number = 2
         var source: String?
-        while fm.fileExists(atPath: target.path) {
-            if size(target.path) == file.size {
+        var mine = claims.take(target.path)
+        defer { if mine { claims.free(target.path) } }
+        while !mine || fm.fileExists(atPath: target.path) {
+            if mine, size(target.path) == file.size {
                 let known = try source ?? read(file.url.path) { _ in try stop() }
                 source = known
                 if try read(target.path, each: { _ in try stop() }) == known {
@@ -185,9 +196,11 @@ enum Engine {
                     return
                 }
             }
+            if mine { claims.free(target.path) }
             target = first.deletingPathExtension().deletingLastPathComponent()
                 .appendingPathComponent("\(first.deletingPathExtension().lastPathComponent)_\(number)" + (ext.isEmpty ? "" : ".\(ext)"))
             number += 1
+            mine = claims.take(target.path)
         }
 
         let partial = target.path + ".part"
@@ -231,6 +244,12 @@ enum Engine {
         let values = try? url.resourceValues(forKeys: [.volumeIsRootFileSystemKey, .volumeIsLocalKey, .volumeTotalCapacityKey])
         guard values?.volumeIsRootFileSystem != true, values?.volumeIsLocal == true, url.path.hasPrefix("/Volumes/") else { return false }
         if FileManager.default.fileExists(atPath: url.appendingPathComponent("DCIM").path) { return true }
+        // freshly formatted cards have no DCIM yet; a stick that already holds client folders is a drive
+        let type = try? url.resourceValues(forKeys: [.volumeIsRemovableKey, .volumeTypeNameKey])
+        if type?.volumeIsRemovable == true, ["exfat", "msdos"].contains(type?.volumeTypeName ?? "") {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []
+            return !names.contains { Folders.number($0) != nil }
+        }
         // sound recorders: small volume with WAV files up to one folder deep
         guard (values?.volumeTotalCapacity ?? .max) < 600_000_000_000 else { return false }
         let options: FileManager.DirectoryEnumerationOptions = [.skipsHiddenFiles, .skipsPackageDescendants]

@@ -15,12 +15,20 @@ enum CardIcon {
         }
     }
 
-    static func image(_ state: State, age: Double, progress: Double = 0) -> NSImage {
-        let image = NSImage(size: NSSize(width: 16, height: 18), flipped: false) { _ in
+    struct Look { var state: State; var age = 5.0; var progress = 0.0 }
+
+    /// One card per look, side by side.
+    static func image(_ looks: [Look]) -> NSImage {
+        let image = NSImage(size: NSSize(width: 16 + 13 * (looks.count - 1), height: 18), flipped: false) { _ in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
-            context.beginTransparencyLayer(auxiliaryInfo: nil)
-            draw(state, age, progress, context)
-            context.endTransparencyLayer()
+            for (index, look) in looks.enumerated() {
+                context.saveGState()
+                context.translateBy(x: Double(index) * 13, y: 0)
+                context.beginTransparencyLayer(auxiliaryInfo: nil)
+                draw(look.state, look.age, look.progress, context)
+                context.endTransparencyLayer()
+                context.restoreGState()
+            }
             return true
         }
         image.isTemplate = true  // macOS colours it for a light or dark menu bar
@@ -80,7 +88,7 @@ enum CardIcon {
             for (row, state) in State.allCases.enumerated() {
                 for (column, age) in ages.enumerated() {
                     let place = NSRect(x: (Double(column) * 20 + 2) * scale, y: size.height - (Double(row) * 22 + 20) * scale, width: 16 * scale, height: 18 * scale)
-                    image(state, age: age, progress: Double(column) / 6).draw(in: place)
+                    image([Look(state: state, age: age, progress: Double(column) / 6)]).draw(in: place)
                 }
             }
             return true

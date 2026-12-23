@@ -9,11 +9,13 @@ filling up = copying, tick = safe, shaking = problem), and a click opens the pan
 - If the drive drops out, it retries for a while; pressing Copy again continues where it stopped.
 - The date comes from the recordings; before 8:00 counts as the night before. A new client gets the next number.
 - Give each card a name (sticker). The app knows it again by its footage until the card is formatted. "Find a file…" shows which card a file came from and whether it is still on it; `Card log.csv` in the event folder has the same list.
+- Several cards can be copied at once, each to its own camera folder; same file names never collide.
+- A freshly formatted card (removable, exFAT or FAT, no client folders) counts as a card, never as a drive to copy to.
 - `PRIVATE` and `MISC` camera index files are skipped, media in there (Sony) is not.
 - Each Mac keeps its own list: `~/Library/Application Support/Card Safe/index.json`.
 
 `./build.sh` builds `build/Card Safe.app`, `./test.sh` tests the copy engine on disk images.
-`CardSafe --demo <card> <folder>` copies a card through the window and saves pictures (tests only).
+`CardSafe --demo <card>,<card>` copies cards through the panel (tests only).
 
 ## Install (for an agent)
 

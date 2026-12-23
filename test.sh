@@ -3,10 +3,10 @@
 set -e
 bin="$(cd "$(dirname "$0")" && pwd)/build/Card Safe.app/Contents/MacOS/CardSafe"
 t=$(mktemp -d); export CARDSAFE_HOME="$t/home"
-cleanup() { for v in CSCARD CSZOOM CSDRIVE CSTINY; do hdiutil detach -quiet -force /Volumes/$v 2>/dev/null || true; done }
+cleanup() { for v in CSCARD CSZOOM CSDRIVE CSTINY CSNEW; do hdiutil detach -quiet -force /Volumes/$v 2>/dev/null || true; done }
 trap cleanup EXIT
 mk() { hdiutil create -quiet -size $2 -fs "$3" -volname $1 "$t/$1.dmg"; hdiutil attach -quiet -nobrowse "$t/$1.dmg"; }
-mk CSCARD 300m ExFAT; mk CSZOOM 60m ExFAT; mk CSDRIVE 500m APFS; mk CSTINY 20m ExFAT
+mk CSCARD 300m ExFAT; mk CSZOOM 60m ExFAT; mk CSDRIVE 500m APFS; mk CSTINY 40m ExFAT
 c=/Volumes/CSCARD; d=/Volumes/CSDRIVE/01_Kunde/x/Wide
 mkdir -p $c/DCIM/108_PANA $c/DCIM/109_PANA $c/PRIVATE/PANA_GRP $c/PRIVATE/M4ROOT/CLIP /Volumes/CSZOOM/261223_1
 head -c 90000000 /dev/urandom > $c/DCIM/108_PANA/P1.MOV; head -c 777 /dev/urandom > $c/DCIM/109_PANA/P1.MOV; : > $c/DCIM/108_PANA/EMPTY.MOV
@@ -31,6 +31,14 @@ hdiutil detach -quiet /Volumes/CSDRIVE; want "$("$bin" --status $c)" "safe 0 mis
 want "$("$bin" --copy $c /Volumes/CSTINY/y || true)" "missing 4" "known files wait for their drive"
 rm -r "$CARDSAFE_HOME"; want "$("$bin" --copy $c /Volumes/CSTINY/y || true)" "ERROR" "full drive reports an error"
 [[ -z "$(find /Volumes/CSTINY -name '*.part')" ]] && echo "ok   no half files left"
+# two cards at once, same names, other content, one folder
+mkdir -p $t/A/DCIM $t/B/DCIM; for i in {1..40}; do head -c 300000 /dev/urandom > $t/A/DCIM/P$i.MOV; head -c 300000 /dev/urandom > $t/B/DCIM/P$i.MOV; done
+"$bin" --both /Volumes/CSTINY/both/Wide $t/A $t/B 2>&1 | head -3 || true
+want "$(for x in /Volumes/CSTINY/both/Wide/*.MOV; do shasum < $x; done | sort | shasum)" "$(for x in $t/{A,B}/DCIM/*.MOV; do shasum < $x; done | sort | shasum)" "two cards at once keep every file"
+rm -rf /Volumes/CSTINY/both 2>/dev/null || true
+# a freshly formatted card is empty; a stick with client folders is a drive
+mk CSNEW 30m ExFAT; want "$("$bin" --status /Volumes/CSNEW)" "card true files 0" "recognises a freshly formatted card"
+mkdir /Volumes/CSNEW/01_Kunde; want "$("$bin" --status /Volumes/CSNEW)" "card false" "a stick with client folders is a drive"
 f() { TZ=Europe/Berlin "$bin" --folders "$@"; }
 have=(01_Siemens 02_Plutoo.ofc 03_kraftschluck 20261218_Mauss 99_Editing Cache)
 want "$(f plutoo.ofc 2026-12-24T03:30:00+01:00 Pacha $have)" "02_Plutoo.ofc/20261223_Pacha" "finds client, 3:30 belongs to the night before"

@@ -1,0 +1,282 @@
+import ServiceManagement
+import SwiftUI
+
+/// The outline of an SD card with its cut corner.
+struct CardShape: Shape {
+    func path(in r: CGRect) -> Path {
+        let cut = r.width * 0.28, round = r.width * 0.1
+        var path = Path()
+        path.move(to: CGPoint(x: r.midX, y: r.minY))
+        path.addLine(to: CGPoint(x: r.maxX - cut, y: r.minY))
+        path.addLine(to: CGPoint(x: r.maxX, y: r.minY + cut))
+        path.addArc(tangent1End: CGPoint(x: r.maxX, y: r.maxY), tangent2End: CGPoint(x: r.minX, y: r.maxY), radius: round)
+        path.addArc(tangent1End: CGPoint(x: r.minX, y: r.maxY), tangent2End: CGPoint(x: r.minX, y: r.minY), radius: round)
+        path.addArc(tangent1End: CGPoint(x: r.minX, y: r.minY), tangent2End: CGPoint(x: r.maxX, y: r.minY), radius: round)
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// The card as a picture: it fills up while copying and turns green when it is safe.
+struct CardArt: View {
+    let state: CardIcon.State
+    let progress: Double
+
+    private var tint: Color {
+        switch state {
+        case .empty, .checking: return .secondary
+        case .waiting: return .orange
+        case .copying: return .blue
+        case .safe: return .green
+        case .problem: return .red
+        }
+    }
+
+    var body: some View {
+        let level = state == .copying ? progress : state == .safe ? 1 : 0
+        ZStack {
+            CardShape().fill(tint.opacity(0.16))
+            CardShape().fill(tint.gradient).mask {
+                GeometryReader { space in
+                    Rectangle().frame(height: space.size.height * level).frame(maxHeight: .infinity, alignment: .bottom)
+                }
+            }
+            CardShape().stroke(tint.opacity(0.55), lineWidth: 1)
+            HStack(spacing: 3) { ForEach(0..<4, id: \.self) { _ in Capsule().fill(.primary.opacity(0.22)).frame(width: 3, height: 9) } }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(.leading, 8).padding(.top, 6)
+            symbol.offset(y: 6)
+        }
+        .frame(width: 54, height: 68)
+        .animation(.easeOut(duration: 0.5), value: progress)
+        .animation(.easeInOut(duration: 0.3), value: state)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private var symbol: some View {
+        switch state {
+        case .empty: Image(systemName: "minus").foregroundStyle(.secondary)
+        case .checking: ProgressView().controlSize(.small)
+        case .waiting: Image(systemName: "arrow.down").font(.title3.bold()).foregroundStyle(tint)
+        case .copying: Text("\(Int(min(99, progress * 100)))%").font(.callout.bold().monospacedDigit()).transaction { $0.animation = nil }
+        case .safe: Image(systemName: "checkmark").font(.title2.bold()).foregroundStyle(.white)
+        case .problem: Image(systemName: "exclamationmark").font(.title2.bold()).foregroundStyle(tint)
+        }
+    }
+}
+
+struct CardTile: View {
+    @ObservedObject var card: Card
+    @ObservedObject var model: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                CardArt(state: card.state, progress: card.progress)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(card.label.isEmpty ? card.name : card.label).font(.headline).lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 0)
+                        if card.copying {
+                            button("stop.fill", "Stop copying this card") { card.stopFlag.isSet = true }
+                        } else {
+                            button("eject.fill", "Eject this card") { model.eject(card.url) }
+                        }
+                    }
+                    status.font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if card.copying {
+                Label(card.role, systemImage: "folder").font(.callout).foregroundStyle(.secondary)
+            } else if !card.files.isEmpty {
+                HStack(spacing: 4) {
+                    TextField("Card name", text: $card.label, prompt: Text("Name on sticker")).textFieldStyle(.roundedBorder).labelsHidden()
+                        .onSubmit { model.remember(card) }
+                    if !model.cardNames.isEmpty {
+                        Menu { ForEach(model.cardNames, id: \.self) { name in Button(name) { card.label = name; model.remember(card) } } }
+                            label: { Image(systemName: "chevron.down") }
+                            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Pick a known card")
+                    }
+                }
+            }
+            if !card.open.isEmpty, !card.copying {
+                HStack {
+                    Picker("Folder", selection: $card.role) { ForEach(Folders.cameras, id: \.self) { Text($0) } }.labelsHidden()
+                    if model.pending.count > 1 {
+                        Button("Copy") { model.copy(card) }.disabled(model.missing(for: [card]) != nil).help("Copy only this card")
+                    }
+                }
+            }
+            if let problem = card.problem {
+                Text(problem).font(.caption).foregroundStyle(.red).textSelection(.enabled).lineLimit(6).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.primary.opacity(0.07)))
+    }
+
+    private func button(_ symbol: String, _ help: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 20, height: 20).contentShape(Rectangle()) }
+            .buttonStyle(.plain).help(help).accessibilityLabel(help)
+    }
+
+    @ViewBuilder private var status: some View {
+        switch card.state {
+        case .copying:
+            Text("\(gigabytes(max(0, card.done))) of \(gigabytes(card.total))").monospacedDigit()
+            Text(card.speed > 0 ? "\(card.minutesLeft) min left" : "Starting…").foregroundStyle(.secondary).monospacedDigit()
+        case .checking: Text("Checking the card…").foregroundStyle(.secondary)
+        case .safe:
+            Text("Safe to eject").foregroundStyle(.green)
+            Text("\(card.files.count) files copied and checked").foregroundStyle(.secondary)
+        case .empty: Text("No footage on this card").foregroundStyle(.secondary)
+        case .waiting, .problem:
+            if !card.open.isEmpty {
+                Text("\(card.open.count) files · \(gigabytes(card.openSize))")
+                Text("Not copied yet").foregroundStyle(.orange)
+            }
+            if card.driveMissing > 0 { Text("\(card.driveMissing) files are on a drive that isn't connected").foregroundStyle(.secondary) }
+        }
+    }
+}
+
+struct FindView: View {
+    @Binding var shown: Bool
+    @State var text = ""
+
+    var body: some View {
+        let rows = HistoryRow.search(text)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Find a file").font(.title3.bold())
+                Spacer()
+                Button("Done") { shown = false }.keyboardShortcut(.cancelAction)
+            }
+            TextField("Search", text: $text, prompt: Text("File, event, client or card")).textFieldStyle(.roundedBorder)
+            if rows.isEmpty { Text("Nothing found.").foregroundStyle(.secondary) }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(rows) { row in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(row.file).font(.headline)
+                            Text("Copied from \(row.from)" + (row.copied.map { " on " + $0.formatted(date: .abbreviated, time: .shortened) } ?? ""))
+                            Text(row.now).foregroundStyle(row.now.hasPrefix("Still") ? .green : .secondary)
+                            Text(row.dest).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                        }
+                        .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+            }
+        }.frame(height: 440)
+    }
+}
+
+struct MainView: View {
+    @ObservedObject var model: Model
+    @State var finding = false
+    @State var atLogin = SMAppService.mainApp.status == .enabled
+
+    var body: some View {
+        Group { if finding { FindView(shown: $finding) } else { main } }
+            .padding(16).frame(width: 480)
+    }
+
+    private var main: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            header
+            destination
+            cards
+            if !model.pending.isEmpty { copyButton }
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text("Card Safe").font(.title3.bold())
+            Spacer()
+            Text(model.summary).font(.callout).foregroundStyle(.secondary).monospacedDigit()
+            Menu {
+                Button("Find a file…") { finding = true }
+                Toggle("Open at login", isOn: Binding(get: { atLogin }, set: { on in
+                    try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
+                    atLogin = SMAppService.mainApp.status == .enabled
+                }))
+                Divider()
+                Button("Quit Card Safe") { NSApp.terminate(nil) }
+            } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("More")
+        }
+    }
+
+    private var destination: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                GridRow {
+                    field("Client") {
+                        HStack(spacing: 4) {
+                            TextField("Client", text: $model.customer, prompt: Text("Pick or type")).textFieldStyle(.roundedBorder).labelsHidden()
+                            Menu { ForEach(model.customers, id: \.self) { name in Button(name) { model.customer = name } } }
+                                label: { Image(systemName: "chevron.down") }
+                                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Clients on this drive")
+                        }
+                    }
+                    field("Event") {
+                        TextField("Event", text: Binding(get: { model.event }, set: { model.event = $0; model.namedAt = $0.isEmpty ? nil : Date() }), prompt: Text("e.g. Pacha"))
+                            .textFieldStyle(.roundedBorder).labelsHidden()
+                    }
+                }
+                GridRow {
+                    field("Copy to") {
+                        Picker("Copy to", selection: $model.drive) {
+                            if model.drive == nil { Text("Connect a drive").tag(URL?.none) }
+                            ForEach(model.drives, id: \.self) { Text($0.lastPathComponent).tag(URL?.some($0)) }
+                        }.labelsHidden()
+                    }
+                    field("Recorded on") {
+                        DatePicker("Recorded on", selection: Binding(get: { model.day }, set: { model.day = $0; model.namedAt = Date() }), displayedComponents: .date).labelsHidden()
+                    }
+                }
+            }
+            if model.ready {
+                Label("\(model.client) / \(model.project)", systemImage: "folder").font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            }
+        }
+    }
+
+    private func field<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            content().frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// Two cards sit side by side, like in the reader.
+    @ViewBuilder private var cards: some View {
+        if model.cards.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "sdcard").font(.system(size: 30)).foregroundStyle(.tertiary)
+                Text("Plug in a card").foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity).padding(.vertical, 28)
+        } else {
+            let rows = stride(from: 0, to: model.cards.count, by: 2).map { Array(model.cards[$0..<min($0 + 2, model.cards.count)]) }
+            VStack(spacing: 10) {
+                ForEach(rows, id: \.first!.id) { row in
+                    HStack(alignment: .top, spacing: 10) { ForEach(row) { CardTile(card: $0, model: model) } }.fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private var copyButton: some View {
+        let pending = model.pending, missing = model.missing(for: pending)
+        let size = gigabytes(pending.reduce(0) { $0 + $1.openSize })
+        let what = pending.count == 1 ? "Copy \(pending[0].open.count) files" : pending.count == 2 ? "Copy both cards" : "Copy all \(pending.count) cards"
+        return VStack(spacing: 6) {
+            Button { pending.forEach(model.copy) } label: { Text("\(what) · \(size)").frame(maxWidth: .infinity).padding(.vertical, 3) }
+                .buttonStyle(.borderedProminent).controlSize(.large).disabled(missing != nil)
+            if let missing { Text(missing).font(.caption).foregroundStyle(.secondary) }
+        }
+    }
+}
