@@ -1,0 +1,13 @@
+# Card Safe
+
+Menu bar app for camera cards. Plug in a card: it shows which files aren't copied yet, copies them to
+`<drive>/<customer>/<date>_<event>/<Wide|Tele|Moving|DJI|Audio|Photos>` and says when the card is safe to eject.
+
+- A file is safe only after the copy was read back from the drive and its SHA-256 matched the card, and while that copy still exists.
+- It never writes to, deletes from or formats a card, and never overwrites a file (a name clash gets `_2`).
+- If the drive drops out, it retries for a while; pressing Copy again continues where it stopped.
+- `PRIVATE` camera index files are skipped, media in there (Sony) is not.
+- Each Mac keeps its own list: `~/Library/Application Support/Card Safe/index.json`.
+
+`./build.sh` builds `build/Card Safe.app`, `./test.sh` tests the copy engine on disk images.
+`CardSafe --demo <card> <folder>` copies a card through the window and saves pictures (tests only).

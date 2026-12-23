@@ -1,0 +1,229 @@
+import CryptoKit
+import Foundation
+
+// Copies never write to or delete from a card. A file counts as safe only after
+// the copy was read back from the destination and its SHA-256 matched the card.
+
+struct CopyError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+struct IndexEntry: Codable {
+    let sample: String
+    let sha256: String
+    let dest: String
+    let volumeUUID: String
+}
+
+struct CardFile {
+    let url: URL
+    let relative: String
+    let size: Int64
+    let modified: Date
+    var key: String { "\(url.lastPathComponent)|\(size)" }
+}
+
+enum FileState { case new, safe, driveMissing }
+
+private let mediaExtensions: Set<String> = [
+    "mov", "mp4", "mxf", "m4v", "avi", "braw", "r3d", "crm", "insv", "360", "lrf", "wav", "mp3", "aac", "m4a",
+    "rw2", "arw", "cr3", "dng", "raf", "nef", "jpg", "jpeg", "heic", "heif", "png", "tif", "tiff", "xml",
+]
+
+final class CopyIndex {
+    static let shared = CopyIndex()
+    private var entries: [String: [IndexEntry]] = [:]
+    private let lock = NSLock()
+    private let file: URL
+
+    private init() {
+        let base = ProcessInfo.processInfo.environment["CARDSAFE_HOME"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Card Safe")
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        file = base.appendingPathComponent("index.json")
+        guard let data = try? Data(contentsOf: file) else { return }
+        if let saved = try? JSONDecoder().decode([String: [IndexEntry]].self, from: data) { entries = saved; return }
+        // unreadable: keep it aside, files then simply count as new
+        try? FileManager.default.moveItem(at: file, to: base.appendingPathComponent("index-damaged-\(Int(Date().timeIntervalSince1970)).json"))
+    }
+
+    func find(_ key: String) -> [IndexEntry] {
+        lock.lock(); defer { lock.unlock() }
+        return entries[key] ?? []
+    }
+
+    func add(_ key: String, _ entry: IndexEntry) throws {
+        lock.lock(); defer { lock.unlock() }
+        entries[key, default: []].removeAll { $0.dest == entry.dest }
+        entries[key, default: []].append(entry)
+        try JSONEncoder().encode(entries).write(to: file, options: .atomic)
+    }
+}
+
+enum Engine {
+    static let chunk = 8 << 20
+
+    static func files(on root: URL) throws -> [CardFile] {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        var failure: Error?
+        guard let walker = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles],
+            errorHandler: { _, error in failure = error; return false }
+        ) else { throw CopyError(message: "Can't read the card.") }
+        var found: [CardFile] = []
+        let base = root.standardizedFileURL.path
+        for case let url as URL in walker {
+            let values = try url.resourceValues(forKeys: Set(keys))
+            guard values.isRegularFile == true else { continue }
+            var relative = String(url.standardizedFileURL.path.dropFirst(base.count))
+            while relative.hasPrefix("/") { relative.removeFirst() }
+            // the camera's own index files; Sony keeps its clips in PRIVATE, so media there still counts
+            if relative.uppercased().hasPrefix("PRIVATE/"), !mediaExtensions.contains(url.pathExtension.lowercased()) { continue }
+            if relative.hasPrefix("DCIM/") { relative.removeFirst(5) }
+            found.append(CardFile(url: url, relative: relative, size: Int64(values.fileSize ?? 0),
+                                  modified: values.contentModificationDate ?? Date()))
+        }
+        if let failure { throw failure }
+        return found.sorted { $0.relative < $1.relative }
+    }
+
+    static func size(_ path: String) -> Int64? {
+        ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.int64Value
+    }
+
+    static func uuid(_ url: URL) -> String {
+        (try? url.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString ?? ""
+    }
+
+    static func hex<D: Sequence>(_ digest: D) -> String where D.Element == UInt8 {
+        digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func open(_ path: String, _ flags: Int32) throws -> Int32 {
+        let fd = Darwin.open(path, flags, 0o644)
+        guard fd >= 0 else { throw CopyError(message: "\(String(cString: strerror(errno))): \(path)") }
+        _ = fcntl(fd, F_NOCACHE, 1)
+        return fd
+    }
+
+    /// Reads a file to its end, bypassing the cache, and returns its SHA-256.
+    static func read(_ path: String, each: (UnsafeRawBufferPointer) throws -> Void) throws -> String {
+        let fd = try open(path, O_RDONLY)
+        defer { close(fd) }
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: 16384)
+        defer { buffer.deallocate() }
+        var hash = SHA256()
+        while true {
+            let count = Darwin.read(fd, buffer, chunk)
+            if count < 0 { throw CopyError(message: "Read error: \(String(cString: strerror(errno)))") }
+            if count == 0 { break }
+            let part = UnsafeRawBufferPointer(start: buffer, count: count)
+            hash.update(bufferPointer: part)
+            try each(part)
+        }
+        return hex(hash.finalize())
+    }
+
+    /// Quick fingerprint: start, middle and end of the file.
+    static func sample(_ path: String, size: Int64) throws -> String {
+        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+        defer { try? handle.close() }
+        var hash = SHA256()
+        for offset in [0, size / 2, max(0, size - 65536)] {
+            try handle.seek(toOffset: UInt64(offset))
+            hash.update(data: try handle.read(upToCount: 65536) ?? Data())
+        }
+        return hex(hash.finalize())
+    }
+
+    static func state(of file: CardFile) throws -> FileState {
+        let entries = CopyIndex.shared.find(file.key)
+        guard !entries.isEmpty else { return .new }
+        let mark = try sample(file.url.path, size: file.size)
+        let same = entries.filter { $0.sample == mark }
+        guard !same.isEmpty else { return .new }
+        let live = same.contains { entry in
+            size(entry.dest) == file.size && uuid(URL(fileURLWithPath: entry.dest)) == entry.volumeUUID
+        }
+        if live { return .safe }
+        // a missing file on a connected drive was deleted, so it is new again
+        let mounted = Set((FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeUUIDStringKey]) ?? []).map(uuid))
+        return same.contains { !mounted.contains($0.volumeUUID) } ? .driveMissing : .new
+    }
+
+    /// Copies one file, reads the copy back, compares, and only then gives it its final name.
+    static func copy(_ file: CardFile, to folder: URL, cancelled: () -> Bool, progress: (Int64) -> Void) throws {
+        let fm = FileManager.default
+        var target = folder.appendingPathComponent(file.relative)
+        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        func stop() throws { if cancelled() { throw CopyError(message: "Stopped") } }
+
+        if fm.fileExists(atPath: target.path) {
+            if size(target.path) == file.size {
+                let source = try read(file.url.path) { part in try stop(); progress(Int64(part.count) / 2) }
+                let existing = try read(target.path) { part in try stop(); progress(Int64(part.count) / 2) }
+                if source == existing { try record(file, target, source); return }
+                progress(-file.size)
+            }
+            // same name, other content: never overwrite
+            let name = target.deletingPathExtension().lastPathComponent, ext = target.pathExtension
+            var number = 2
+            repeat {
+                target = target.deletingLastPathComponent().appendingPathComponent("\(name)_\(number)" + (ext.isEmpty ? "" : ".\(ext)"))
+                number += 1
+            } while fm.fileExists(atPath: target.path)
+        }
+
+        let partial = target.path + ".part"
+        do {
+            let out = try open(partial, O_WRONLY | O_CREAT | O_TRUNC)
+            var source = ""
+            do {
+                defer { close(out) }
+                source = try read(file.url.path) { part in
+                    try stop()
+                    var done = 0
+                    while done < part.count {
+                        let count = write(out, part.baseAddress! + done, part.count - done)
+                        if count <= 0 { throw CopyError(message: "Write error: \(String(cString: strerror(errno)))") }
+                        done += count
+                    }
+                    progress(Int64(part.count) / 2)
+                }
+                if fcntl(out, F_FULLFSYNC) != 0, fsync(out) != 0 { throw CopyError(message: "The drive didn't confirm the write.") }
+            }
+            let copied = try read(partial) { part in try stop(); progress(Int64(part.count) / 2) }
+            guard copied == source, size(partial) == file.size else { throw CopyError(message: "The copy didn't match the card.") }
+            try fm.setAttributes([.modificationDate: file.modified], ofItemAtPath: partial)
+            guard rename(partial, target.path) == 0 else { throw CopyError(message: "Couldn't name the finished file.") }
+            try record(file, target, source)
+        } catch {
+            try? fm.removeItem(atPath: partial)
+            throw error
+        }
+    }
+
+    private static func record(_ file: CardFile, _ target: URL, _ sha: String) throws {
+        try CopyIndex.shared.add(file.key, IndexEntry(
+            sample: try sample(file.url.path, size: file.size), sha256: sha, dest: target.path, volumeUUID: uuid(target)))
+    }
+
+    static func isCard(_ url: URL) -> Bool {
+        let values = try? url.resourceValues(forKeys: [.volumeIsRootFileSystemKey, .volumeIsLocalKey, .volumeTotalCapacityKey])
+        guard values?.volumeIsRootFileSystem != true, values?.volumeIsLocal == true, url.path.hasPrefix("/Volumes/") else { return false }
+        if FileManager.default.fileExists(atPath: url.appendingPathComponent("DCIM").path) { return true }
+        // sound recorders: small volume with WAV files up to one folder deep
+        guard (values?.volumeTotalCapacity ?? .max) < 600_000_000_000 else { return false }
+        let options: FileManager.DirectoryEnumerationOptions = [.skipsHiddenFiles, .skipsPackageDescendants]
+        guard let walker = FileManager.default.enumerator(at: url, includingPropertiesForKeys: nil, options: options) else { return false }
+        var seen = 0
+        for case let item as URL in walker {
+            seen += 1
+            if seen > 400 { return false }
+            if walker.level >= 3 { walker.skipDescendants() }
+            if item.pathExtension.lowercased() == "wav" { return true }
+        }
+        return false
+    }
+}

@@ -1,0 +1,30 @@
+#!/bin/zsh
+# End-to-end test on throwaway disk images: copy, verify, resume, name clash, deleted copy, missing drive, full drive.
+set -e
+bin="$(cd "$(dirname "$0")" && pwd)/build/Card Safe.app/Contents/MacOS/CardSafe"
+t=$(mktemp -d); export CARDSAFE_HOME="$t/home"
+cleanup() { for v in CSCARD CSZOOM CSDRIVE CSTINY; do hdiutil detach -quiet -force /Volumes/$v 2>/dev/null || true; done }
+trap cleanup EXIT
+mk() { hdiutil create -quiet -size $2 -fs "$3" -volname $1 "$t/$1.dmg"; hdiutil attach -quiet -nobrowse "$t/$1.dmg"; }
+mk CSCARD 300m ExFAT; mk CSZOOM 60m ExFAT; mk CSDRIVE 500m APFS; mk CSTINY 20m ExFAT
+c=/Volumes/CSCARD; d=/Volumes/CSDRIVE/01_Kunde/x/Wide
+mkdir -p $c/DCIM/108_PANA $c/DCIM/109_PANA $c/PRIVATE/PANA_GRP $c/PRIVATE/M4ROOT/CLIP /Volumes/CSZOOM/261223_1
+head -c 90000000 /dev/urandom > $c/DCIM/108_PANA/P1.MOV; head -c 777 /dev/urandom > $c/DCIM/109_PANA/P1.MOV; : > $c/DCIM/108_PANA/EMPTY.MOV
+echo idx > $c/PRIVATE/PANA_GRP/FILEINFO.TBL; head -c 5000 /dev/urandom > $c/PRIVATE/M4ROOT/CLIP/C1.MP4
+head -c 9000000 /dev/urandom > /Volumes/CSZOOM/261223_1/a.WAV
+want() { [[ "$1" == *"$2"* ]] && echo "ok   $3" || { echo "FAIL $3: got '$1', want '$2'"; exit 1; } }
+want "$("$bin" --status $c)" "card true files 4 new 4 safe 0" "finds footage, skips camera index"
+want "$("$bin" --status /Volumes/CSZOOM)" "card true files 1 new 1" "recognises sound recorder"
+mkdir -p $d/108_PANA; echo other > $d/108_PANA/P1.MOV
+want "$("$bin" --copy $c $d)" "new 0 safe 4" "copies and verifies"
+want "$(cat $d/108_PANA/P1.MOV)" "other" "never overwrites"
+cmp $c/DCIM/108_PANA/P1.MOV $d/108_PANA/P1_2.MOV && cmp $c/DCIM/109_PANA/P1.MOV $d/109_PANA/P1.MOV && echo "ok   bytes identical"
+want "$("$bin" --copy $c $d)" "moved 0" "second run copies nothing"
+rm $d/108_PANA/P1_2.MOV; want "$("$bin" --status $c)" "new 1 safe 3" "deleted copy counts as new"
+printf X | dd of=$c/DCIM/109_PANA/P1.MOV bs=1 seek=0 conv=notrunc 2>/dev/null
+want "$("$bin" --status $c)" "new 2 safe 2" "changed file counts as new"
+"$bin" --copy $c $d >/dev/null
+hdiutil detach -quiet /Volumes/CSDRIVE; want "$("$bin" --status $c)" "safe 0 missing 4" "unplugged drive is not safe"
+want "$("$bin" --copy $c /Volumes/CSTINY/y || true)" "missing 4" "known files wait for their drive"
+rm -r "$CARDSAFE_HOME"; want "$("$bin" --copy $c /Volumes/CSTINY/y || true)" "ERROR" "full drive reports an error"
+[[ -z "$(find /Volumes/CSTINY -name '*.part')" ]] && echo "ok   no half files left"
