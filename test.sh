@@ -48,6 +48,14 @@ cmp $e/Wide/108_PANA/P1.MOV $n/01_Kunde/20261223_x/Wide/108_PANA/P1.MOV && [[ ! 
 m=$(stat -f %i $n/01_Kunde/20261223_x/Audio/a.WAV); head -c 3000000 /dev/urandom > $e/Audio/b.WAV; rm $n/01_Kunde/20261223_x/Wide/108_PANA/P1.MOV
 want "$("$bin" --backup nas $n $e)" "saved 3 of 3" "adds new and missing files"
 want "$(stat -f %i $n/01_Kunde/20261223_x/Audio/a.WAV)" "$m" "leaves saved files alone"
+# the offer when a drive is plugged in
+mkdir -p "/Volumes/CSTINY/02_Test/20261220_Loose" /Volumes/CSTINY/20261218_Root/Video /Volumes/CSTINY/20261218_Root/Exports; echo a > "/Volumes/CSTINY/02_Test/20261220_Loose/a.MOV"; echo b > /Volumes/CSTINY/20261218_Root/Video/b.MOV; echo c > /Volumes/CSTINY/20261218_Root/Exports/c.mp4
+offer() { CARDSAFE_OFFICE=$1 "$bin" --unsaved /Volumes/CSTINY -backup.nas.folder $n -backup.nas.share smb://nas/x; }
+want "$(offer 1)" "2 shoots" "offers shoots the NAS doesn't have"
+want "$(offer 1)" "20261220_Loose,20261218_Root" "newest first, any folder layout"
+want "$(offer 0)" "nothing to offer" "no offer outside the office"
+"$bin" --backup nas $n /Volumes/CSTINY/20261218_Root >/dev/null; want "$(offer 1)" "1 shoot (" "saved shoots aren't offered again"
+[[ -e $n/20261218_Root/Video/b.MOV && ! -e $n/20261218_Root/Exports ]] && echo "ok   same folders as on the drive"
 want "$("$bin" --backup nas /Volumes/CSGONE/Footage $e || true)" "saved 0 of 0 The NAS can't be reached" "NAS out of reach is reported"
 f() { TZ=Europe/Berlin "$bin" --folders "$@"; }
 have=(01_Siemens 02_Plutoo.ofc 03_kraftschluck 20261218_Mauss 99_Editing Cache)

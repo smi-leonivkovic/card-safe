@@ -7,6 +7,12 @@ import NetFS
 final class Place: ObservableObject, Identifiable {
     enum Kind: String { case nas, drive }
     struct Record: Codable { let sha256: String; let target: String }
+    struct Offer { let drive: URL; let shoots: [URL]; let size: Int64; let free: Int64
+        var text: String {
+            let what = "\(shoots.count) \(shoots.count == 1 ? "shoot" : "shoots") (\(gigabytes(size))) \(shoots.count == 1 ? "isn't" : "aren't") on the NAS yet."
+            return size < free ? what : what + " Only \(gigabytes(max(0, free))) fits, newest first."
+        }
+    }
 
     let kind: Kind
     var id: String { kind.rawValue }
@@ -23,6 +29,10 @@ final class Place: ObservableObject, Identifiable {
     @Published private(set) var total: Int64 = 0
     @Published private(set) var speed = 0.0
     @Published private(set) var problem: String?
+    @Published private(set) var once: Bool  // one accepted backup, without saving every later event too
+    @Published var offer: Offer?
+    /// Called when an accepted backup is over, with what to tell the user.
+    var finished: (String) -> Void = { _ in }
 
     private let cardsBusy: () -> Bool
     private let lock = NSLock()
@@ -30,6 +40,7 @@ final class Place: ObservableObject, Identifiable {
     private var projects: [String]
     private var stop = Flag()
     private var again = false
+    private let full = Flag()
     private let store: URL
     private let defaults = UserDefaults.standard
 
@@ -38,6 +49,7 @@ final class Place: ObservableObject, Identifiable {
         self.cardsBusy = cardsBusy
         store = CopyIndex.home.appendingPathComponent("backup-\(kind.rawValue).json")
         on = defaults.bool(forKey: "backup.\(kind.rawValue).on")
+        once = defaults.bool(forKey: "backup.\(kind.rawValue).once")
         folder = defaults.string(forKey: "backup.\(kind.rawValue).folder").map { URL(fileURLWithPath: $0) }
         projects = defaults.stringArray(forKey: "backup.\(kind.rawValue).projects") ?? []
         if kind == .drive { try? FileManager.default.removeItem(at: CopyIndex.home.appendingPathComponent("upload")) }  // left over from a crash
@@ -46,8 +58,10 @@ final class Place: ObservableObject, Identifiable {
 
     var progress: Double { total > 0 ? min(1, Double(done) / Double(total)) : 0 }
 
+    var active: Bool { on || once }
+
     var status: String {
-        if !on { return "Off" }
+        if !active { return "Off" }
         if let problem { return problem }
         if waiting { return "Waits until the cards are copied" }
         if running, total > 0 {
@@ -91,7 +105,8 @@ final class Place: ObservableObject, Identifiable {
 
     func turn(_ value: Bool, project: URL?) {
         if value, folder == nil { choose(); if folder == nil { return } }
-        on = value; problem = nil
+        on = value; problem = nil; offer = nil
+        setOnce(false)
         defaults.set(value, forKey: "backup.\(kind.rawValue).on")
         if value { if let project { add(project) } else { run() } } else { halt() }
     }
@@ -105,12 +120,42 @@ final class Place: ObservableObject, Identifiable {
         run()
     }
 
+    private func setOnce(_ value: Bool) { once = value; defaults.set(value, forKey: "backup.\(kind.rawValue).once") }
+
+    /// Backs up the offered shoots, then switches itself off again.
+    func accept() {
+        guard let offer else { return }
+        self.offer = nil
+        if !on { setOnce(true) }
+        projects = offer.shoots.map(\.path) + projects.filter { path in !offer.shoots.contains { $0.path == path } }
+        defaults.set(projects, forKey: "backup.\(kind.rawValue).projects")
+        run()
+    }
+
+    private var share: URL? { defaults.string(forKey: "backup.nas.share").flatMap(URL.init(string:)) }
+
+    /// Looks for shoots on this drive that aren't on the NAS. Only in the office, and never from the main thread.
+    func unsaved(on drive: URL) -> Offer? {
+        guard kind == .nas, let folder, let host = share?.host, Office.here(host), (try? connect(folder)) != nil else { return nil }
+        var size: Int64 = 0
+        let shoots = Shoots.on(drive).filter { shoot in
+            let root = Self.target(shoot, in: folder)
+            let open = ((try? Self.footage(in: shoot)) ?? []).filter { file in
+                // the other Mac may have saved it: same name and size is enough here, the backup itself compares the content
+                !isSaved(file, in: root) && Engine.size(root.appendingPathComponent(file.relative).path) != file.size
+            }
+            size += open.reduce(0) { $0 + $1.size }
+            return !open.isEmpty
+        }
+        return shoots.isEmpty ? nil : Offer(drive: drive, shoots: shoots, size: size, free: Self.free(folder) - Self.reserve(folder))
+    }
+
     private func halt() { stop.isSet = true; stop = Flag(); running = false; waiting = false; speed = 0 }
 
     func run() {
-        guard on, let folder, !projects.isEmpty else { return }
+        guard active, let folder, !projects.isEmpty else { return }
         if running { again = true; return }
-        running = true; again = false; problem = nil
+        running = true; again = false; problem = nil; full.isSet = false
         let stop = stop, projects = projects
         DispatchQueue.global(qos: .utility).async {
             let awake = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "Saving footage to \(self.name)")
@@ -122,6 +167,13 @@ final class Place: ObservableObject, Identifiable {
                 self.projects.removeAll { finished.contains($0) }
                 self.defaults.set(self.projects, forKey: "backup.\(self.kind.rawValue).projects")
                 if self.again { self.run(); return }
+                if self.once, self.projects.isEmpty {
+                    self.setOnce(false); self.finished("\(self.files) files are on the NAS and checked.")
+                } else if self.once, self.full.isSet {
+                    // no point in trying again every minute
+                    self.setOnce(false); self.projects = []; self.defaults.set([String](), forKey: "backup.nas.projects")
+                    self.finished("The NAS is almost full. \(self.saved) of \(self.files) files are saved, the rest didn't fit.")
+                }
                 // a drive that is unplugged, or a line that dropped: look again in a while
                 if !self.projects.isEmpty { DispatchQueue.main.asyncAfter(deadline: .now() + 60) { if !stop.isSet { self.run() } } }
             }
@@ -132,18 +184,20 @@ final class Place: ObservableObject, Identifiable {
 
     private struct Item { let file: CardFile; let project: URL }
 
-    /// Raw footage only: the camera folders, not exports or caches.
+    private static let left: Set<String> = ["exports", "cache", "cacheclip", "card log.csv"]
+
+    /// Everything in the event folder except exports and caches.
     static func footage(in project: URL) throws -> [CardFile] {
-        try Folders.cameras.flatMap { camera -> [CardFile] in
-            let root = project.appendingPathComponent(camera)
-            guard FileManager.default.fileExists(atPath: root.path) else { return [] }
-            return try Engine.files(on: root).filter { $0.url.pathExtension != "part" }
-                .map { CardFile(url: $0.url, relative: camera + "/" + $0.relative, size: $0.size, modified: $0.modified) }
+        try Engine.files(on: project).filter { file in
+            file.url.pathExtension != "part" && !left.contains(file.relative.split(separator: "/").first.map { $0.lowercased() } ?? "")
         }
     }
 
     static func target(_ project: URL, in folder: URL) -> URL {
-        folder.appendingPathComponent(project.deletingLastPathComponent().lastPathComponent).appendingPathComponent(project.lastPathComponent)
+        // same place as on the drive: /Volumes/<drive>/<Client>/<Event>
+        let parts = project.pathComponents
+        let inside = parts.count > 3 && parts[1] == "Volumes" ? Array(parts.dropFirst(3)) : Array(parts.suffix(2))
+        return inside.reduce(folder) { $0.appendingPathComponent($1) }
     }
 
     private func key(_ file: CardFile) -> String { "\(file.url.path)|\(file.size)|\(Int(file.modified.timeIntervalSince1970))" }
@@ -165,6 +219,7 @@ final class Place: ObservableObject, Identifiable {
     /// Returns the events that are completely saved.
     func save(_ projects: [String], to folder: URL, stop: Flag) -> [String] {
         do {
+            if kind == .nas, once, !on, let host = share?.host, !Office.here(host) { throw CopyError(message: "Continues when you're in the office.") }
             try connect(folder)
             var open: [Item] = [], all = 0, size: Int64 = 0, ready: Int64 = 0, unplugged: String?
             var left: Set<String> = []
@@ -187,7 +242,7 @@ final class Place: ObservableObject, Identifiable {
             left.formUnion(work(open, to: folder, before: before, stop: stop))
             return projects.filter { !left.contains($0) }
         } catch {
-            show({ self.problem = error.localizedDescription + " Trying again." }, stop)
+            show({ self.problem = error.localizedDescription }, stop)
             return []
         }
     }
@@ -257,7 +312,12 @@ final class Place: ObservableObject, Identifiable {
     }
 
     private func room(for size: Int64, at folder: URL) throws {
-        guard Self.free(folder) > size + 10_000_000_000 else { throw CopyError(message: "The NAS is almost full.") }
+        guard Self.free(folder) > size + Self.reserve(folder) else { full.isSet = true; throw CopyError(message: "The NAS is almost full.") }
+    }
+
+    /// 5 % stays free: a NAS that is filled up gets slow for everyone.
+    private static func reserve(_ url: URL) -> Int64 {
+        Int64((try? url.resourceValues(forKeys: [.volumeTotalCapacityKey]))?.volumeTotalCapacity ?? 0) / 20
     }
 
     /// Makes sure the folder is really there, so nothing lands on this Mac's own disk instead.
@@ -268,7 +328,7 @@ final class Place: ObservableObject, Identifiable {
         }
         let volume = "/" + folder.pathComponents.dropFirst().prefix(2).joined(separator: "/")
         func mounted() -> Bool { Engine.volumes(local: false).contains { $0.path == volume } }
-        if !mounted(), let share = defaults.string(forKey: "backup.nas.share").flatMap(URL.init(string:)) {
+        if !mounted(), let share {
             // uses the login saved in the keychain and never shows a window; a soft mount gives errors instead of hanging
             let quiet = NSMutableDictionary(dictionary: [kNAUIOptionKey as String: kNAUIOptionNoUI as String])
             let soft = NSMutableDictionary(dictionary: [kNetFSSoftMountKey as String: true])

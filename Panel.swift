@@ -152,15 +152,20 @@ struct PlaceTile: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: place.symbol).foregroundStyle(place.on ? Color.accentColor : .secondary)
+                Image(systemName: place.symbol).foregroundStyle(place.active ? Color.accentColor : .secondary)
                 Text(place.name).font(.callout.weight(.medium)).lineLimit(1)
                 Spacer(minLength: 0)
-                Toggle(place.name, isOn: Binding(get: { place.on }, set: { place.turn($0, project: model.projectFolder) }))
+                Toggle(place.name, isOn: Binding(get: { place.active }, set: { place.turn($0, project: model.projectFolder) }))
                     .toggleStyle(.switch).controlSize(.mini).labelsHidden().help("Also save every event here")
             }
-            if place.on, place.running, place.total > 0 { ProgressView(value: place.progress).controlSize(.small) }
-            Text(place.status).font(.caption).foregroundStyle(place.on && place.problem != nil ? .orange : .secondary).monospacedDigit()
+            if place.active, place.running, place.total > 0 { ProgressView(value: place.progress).controlSize(.small) }
+            if let offer = place.offer {
+                Text(offer.text).font(.caption).fixedSize(horizontal: false, vertical: true)
+                Button("Back up \(offer.drive.lastPathComponent)") { place.accept() }.controlSize(.small)
+            } else {
+            Text(place.status).font(.caption).foregroundStyle(place.active && place.problem != nil ? .orange : .secondary).monospacedDigit()
                 .lineLimit(2).fixedSize(horizontal: false, vertical: true).help(place.folder?.path ?? "")
+            }
         }
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

@@ -58,6 +58,17 @@ final class Model: ObservableObject {
     private var watching: [String: AnyCancellable] = [:]
     private var started = false
     var onArrival: () -> Void = {}
+    var onOffer: (Place.Offer) -> Void = { _ in }
+
+    /// A drive was just plugged in: offer to back up what the NAS doesn't have yet.
+    fileprivate func offerBackup(_ drive: URL) {
+        let nas = places[0]
+        guard !nas.on, !nas.running else { nas.run(); return }
+        DispatchQueue.global(qos: .utility).async {
+            guard let offer = nas.unsaved(on: drive) else { return }
+            DispatchQueue.main.async { nas.offer = offer; self.onOffer(offer) }
+        }
+    }
 
     /// Lets newly plugged in cards drop into place, one after the other.
     func land() {
@@ -119,6 +130,8 @@ final class Model: ObservableObject {
 
     fileprivate func update(_ found: [URL], _ drives: [URL]) {
         cards.removeAll { card in !card.copying && !found.contains(card.url) }
+        if started { drives.filter { !self.drives.contains($0) }.forEach(offerBackup) }
+        if let offer = places[0].offer, !drives.contains(offer.drive) { places[0].offer = nil }
         self.drives = drives
         loadCustomers()
         if drive.map({ !drives.contains($0) }) ?? true {
@@ -272,6 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = Model()
     var item: NSStatusItem!
     let popover = NSPopover()
+    private lazy var notices = Notices()
     private var shown: [String: (state: CardIcon.State, since: Date)] = [:]
     private var frames: Timer?
 
@@ -285,6 +299,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let panel = NSHostingController(rootView: MainView(model: model))
         panel.sizingOptions = .preferredContentSize  // the panel is as tall as its content
         popover.contentViewController = panel
+        let nas = model.places[0]
+        notices.start()
+        notices.backUp = { nas.accept() }
+        notices.open = { [weak self] in self?.show() }
+        nas.finished = { [weak self] in self?.notices.show("NAS backup", $0, offer: false) }
+        model.onOffer = { [weak self] in
+            self?.notices.show("Back up \($0.drive.lastPathComponent)?", $0.text, offer: true)
+            if CommandLine.arguments.contains("--accept") { self?.show(); DispatchQueue.main.asyncAfter(deadline: .now() + 4) { nas.accept() } }  // test mode
+        }
         model.onArrival = { [weak self] in self?.cardArrived() }
         // the panel opened itself without taking the keyboard, so a click elsewhere has to close it here
         NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in self?.popover.performClose(nil) }
@@ -389,7 +412,7 @@ enum Main {
     static func main() {
         let arguments = CommandLine.arguments
         // test entry points: --copy <card> <folder> and --status <card>
-        if arguments.count >= 3, ["--copy", "--status", "--folders", "--name", "--whois", "--find", "--both", "--backup"].contains(arguments[1]) { exit(commandLine(arguments)) }
+        if arguments.count >= 3, ["--copy", "--status", "--folders", "--name", "--whois", "--find", "--both", "--backup", "--unsaved"].contains(arguments[1]) { exit(commandLine(arguments)) }
         if arguments.count == 3, arguments[1] == "--icons" { do { try CardIcon.sheet(to: arguments[2]); exit(0) } catch { print(error); exit(1) } }
         if arguments.count >= 3, arguments[1] == "--panel" { panel(to: arguments[2]); exit(0) }
         let app = NSApplication.shared
@@ -432,6 +455,11 @@ enum Main {
                 } catch { print("ERROR \(error.localizedDescription)"); failed = true }
             }
             return failed ? 1 : 0
+        }
+        if arguments[1] == "--unsaved" {
+            // <drive>: what the backup message would say
+            print(Place(.nas) { false }.unsaved(on: URL(fileURLWithPath: arguments[2])).map { $0.text + " " + $0.shoots.map(\.lastPathComponent).joined(separator: ",") } ?? "nothing to offer")
+            return 0
         }
         if arguments[1] == "--backup" {
             // <nas|drive> <folder> <event folder>

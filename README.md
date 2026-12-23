@@ -12,7 +12,8 @@ filling up = copying, tick = safe, shaking = problem), and a click opens the pan
 - Several cards can be copied at once, each to its own camera folder; same file names never collide.
 - A freshly formatted card (removable, exFAT or FAT, no client folders) counts as a card, never as a drive to copy to.
 - `PRIVATE` and `MISC` camera index files are skipped, media in there (Sony) is not.
-- Office NAS and Google Drive (switches at the bottom, off by default): a second copy of the event's camera folders to `<folder>/<Client>/<Event>`, read from the drive, never from the card. It waits while cards are copied, continues after a restart and never deletes. NAS copies are read back and compared; Drive counts a file once Google confirms the upload, then the space on this Mac is freed. `Exports` is left out.
+- Office NAS and Google Drive (switches at the bottom, off by default): a second copy of the event folder to `<folder>/<Client>/<Event>`, read from the drive, never from the card. It waits while cards are copied, continues after a restart and never deletes. NAS copies are read back and compared; Drive counts a file once Google confirms the upload, then the space on this Mac is freed. `Exports`, caches and `Card log.csv` are left out.
+- Plug in a drive while this Mac is in the NAS's own network (not over VPN): a message says which dated folders (`20261223_Pacha`) aren't on the NAS yet and offers to back them up. Accepting does it once and switches off again; it pauses outside the office.
 - Three files of a card overlap (read, write, check), so the card is always being read: about 25-40 % faster than one after the other.
 - Each Mac keeps its own list: `~/Library/Application Support/Card Safe/index.json`.
 
