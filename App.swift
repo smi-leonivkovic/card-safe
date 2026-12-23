@@ -88,8 +88,7 @@ final class Model: ObservableObject {
     func refresh() {
         DispatchQueue.global().async {
             let keys: [URLResourceKey] = [.volumeIsReadOnlyKey, .volumeIsBrowsableKey, .volumeIsLocalKey]
-            let volumes = (FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: .skipHiddenVolumes) ?? [])
-                .filter { $0.path.hasPrefix("/Volumes/") }
+            let volumes = Engine.volumes(local: true).filter { (try? $0.resourceValues(forKeys: Set(keys)))?.volumeIsBrowsable != false }
             let cards = volumes.filter(Engine.isCard)
             let drives = volumes.filter { url in
                 let values = try? url.resourceValues(forKeys: Set(keys))
@@ -215,33 +214,17 @@ final class Model: ObservableObject {
         card.problem = nil; remember(card); card.copying = true; card.done = 0; card.total = max(1, need); card.speed = 0; card.stopFlag.isSet = false
         let awake = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiated], reason: "Copying a card")
         DispatchQueue.global(qos: .userInitiated).async {
-            var moved: Int64 = 0, shown = Date()
+            var shown = Date()
             let began = Date()
-            var failures: [String] = []
-            for file in todo where !card.stopFlag.isSet {
-                let before = moved
-                for attempt in 1...5 {
-                    do {
-                        // never create folders on the system disk when the drive is gone
-                        guard Engine.uuid(drive) == driveID, !driveID.isEmpty else { throw CopyError(message: "\(drive.lastPathComponent) is disconnected.") }
-                        try Folders.create(project)
-                        try Engine.copy(file, to: folder, card: label, cancelled: { card.stopFlag.isSet }) { count in
-                            moved += count
-                            if Date().timeIntervalSince(shown) > 0.5 {
-                                shown = Date()
-                                let now = moved, rate = Double(moved) / Date().timeIntervalSince(began)
-                                DispatchQueue.main.async { card.done = now; card.speed = rate }
-                            }
-                        }
-                        break
-                    } catch {
-                        moved = before
-                        if card.stopFlag.isSet { break }
-                        if attempt == 5 { failures.append("\(file.url.lastPathComponent): \(error.localizedDescription)"); break }
-                        for _ in 0..<(attempt * 10) where !card.stopFlag.isSet { Thread.sleep(forTimeInterval: 1) }
-                    }
-                }
-                if failures.count >= 3 { break }
+            let failures = Engine.copyAll(todo, to: folder, card: label, stop: card.stopFlag, ready: {
+                // never create folders on the system disk when the drive is gone
+                guard Engine.uuid(drive) == driveID, !driveID.isEmpty else { throw CopyError(message: "\(drive.lastPathComponent) is disconnected.") }
+                try Folders.create(project)
+            }) { moved in
+                guard Date().timeIntervalSince(shown) > 0.5 else { return }
+                shown = Date()
+                let rate = Double(moved) / Date().timeIntervalSince(began)
+                DispatchQueue.main.async { card.done = moved; card.speed = rate }
             }
             DispatchQueue.main.async {
                 ProcessInfo.processInfo.endActivity(awake)
@@ -397,9 +380,9 @@ enum Main {
             let files = try Engine.files(on: card)
             if arguments[1] == "--copy" {
                 var moved: Int64 = 0
-                for file in files where try Engine.state(of: file) == .new {
-                    try Engine.copy(file, to: URL(fileURLWithPath: arguments[3]), card: CardNames.shared.recognise(files) ?? "unnamed", cancelled: { false }) { moved += $0 }
-                }
+                let todo = try files.filter { try Engine.state(of: $0) == .new }
+                let failures = Engine.copyAll(todo, to: URL(fileURLWithPath: arguments[3]), card: CardNames.shared.recognise(files) ?? "unnamed", attempts: 1, stop: Flag(), ready: {}) { moved = $0 }
+                if let first = failures.first { throw CopyError(message: first) }
                 print("moved \(moved)")
             }
             let states = try files.map(Engine.state)

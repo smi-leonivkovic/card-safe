@@ -129,14 +129,17 @@ enum Engine {
     }
 
     /// Reads a file to its end, bypassing the cache, and returns its SHA-256.
-    static func read(_ path: String, each: (UnsafeRawBufferPointer) throws -> Void) throws -> String {
+    /// The gate lets several files of one card overlap while the card itself still serves one read at a time.
+    static func read(_ path: String, gate: NSLock? = nil, each: (UnsafeRawBufferPointer) throws -> Void) throws -> String {
         let fd = try open(path, O_RDONLY)
         defer { close(fd) }
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: 16384)
         defer { buffer.deallocate() }
         var hash = SHA256()
         while true {
+            gate?.lock()
             let count = Darwin.read(fd, buffer, chunk)
+            gate?.unlock()
             if count < 0 { throw CopyError(message: "Read error: \(String(cString: strerror(errno)))") }
             if count == 0 { break }
             let part = UnsafeRawBufferPointer(start: buffer, count: count)
@@ -169,12 +172,13 @@ enum Engine {
         }
         if live { return .safe }
         // a missing file on a connected drive was deleted, so it is new again
-        let mounted = Set((FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeUUIDStringKey]) ?? []).map(uuid))
+        let mounted = Set(volumes(local: true).map(uuid))
         return same.contains { !mounted.contains($0.volumeUUID) } ? .driveMissing : .new
     }
 
     /// Copies one file, reads the copy back, compares, and only then gives it its final name.
-    static func copy(_ file: CardFile, to folder: URL, card: String, cancelled: () -> Bool, progress: (Int64) -> Void) throws {
+    /// Returns where it ended up and its SHA-256.
+    static func transfer(_ file: CardFile, to folder: URL, gate: NSLock? = nil, cancelled: () -> Bool, progress: (Int64) -> Void) throws -> (URL, String) {
         let fm = FileManager.default
         var target = folder.appendingPathComponent(file.relative)
         try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -188,12 +192,11 @@ enum Engine {
         defer { if mine { claims.free(target.path) } }
         while !mine || fm.fileExists(atPath: target.path) {
             if mine, size(target.path) == file.size {
-                let known = try source ?? read(file.url.path) { _ in try stop() }
+                let known = try source ?? read(file.url.path, gate: gate) { _ in try stop() }
                 source = known
                 if try read(target.path, each: { _ in try stop() }) == known {
                     progress(file.size)
-                    try record(file, target, known, card, folder)
-                    return
+                    return (target, known)
                 }
             }
             if mine { claims.free(target.path) }
@@ -210,7 +213,7 @@ enum Engine {
             var source = ""
             do {
                 defer { close(out) }
-                source = try read(file.url.path) { part in
+                source = try read(file.url.path, gate: gate) { part in
                     try stop()
                     var done = 0
                     while done < part.count {
@@ -231,13 +234,67 @@ enum Engine {
             try? fm.removeItem(atPath: partial)
             throw error
         }
-        try record(file, target, copiedHash, card, folder)
+        return (target, copiedHash)
+    }
+
+    static func copy(_ file: CardFile, to folder: URL, card: String, gate: NSLock? = nil, cancelled: () -> Bool, progress: (Int64) -> Void) throws {
+        let (target, sha) = try transfer(file, to: folder, gate: gate, cancelled: cancelled, progress: progress)
+        try record(file, target, sha, card, folder)
+    }
+
+    /// Copies a whole card. While one file is written and checked, the next is already being read, so the card never waits.
+    static func copyAll(_ files: [CardFile], to folder: URL, card: String, attempts: Int = 5, stop: Flag,
+                        ready: () throws -> Void, progress: (Int64) -> Void) -> [String] {
+        let gate = NSLock(), lock = NSLock()
+        var next = 0, moved: Int64 = 0, failures: [String] = []
+        func locked<T>(_ work: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return work() }
+        func take() -> CardFile? {
+            locked {
+                guard !stop.isSet, failures.count < 3, next < files.count else { return nil }
+                next += 1
+                return files[next - 1]
+            }
+        }
+        DispatchQueue.concurrentPerform(iterations: min(3, files.count)) { _ in
+            while let file = take() {
+                for attempt in 1...attempts {
+                    var mine: Int64 = 0
+                    do {
+                        try ready()
+                        try copy(file, to: folder, card: card, gate: gate, cancelled: { stop.isSet }) { count in
+                            mine += count
+                            locked { moved += count; progress(moved) }
+                        }
+                        break
+                    } catch {
+                        locked { moved -= mine }
+                        if stop.isSet { break }
+                        if attempt == attempts { locked { failures.append("\(file.url.lastPathComponent): \(error.localizedDescription)") }; break }
+                        for _ in 0..<(attempt * 10) where !stop.isSet { Thread.sleep(forTimeInterval: 1) }
+                    }
+                }
+            }
+        }
+        return failures
     }
 
     private static func record(_ file: CardFile, _ target: URL, _ sha: String, _ card: String, _ folder: URL) throws {
         try EventLog.add(folder.deletingLastPathComponent(), card: card, file: file, dest: target.path, sha: sha)
         try CopyIndex.shared.add(file.key, IndexEntry(
             sample: try sample(file.url.path, size: file.size), sha256: sha, dest: target.path, volumeUUID: uuid(target), card: card, copied: Date()))
+    }
+
+    /// Mounted disks, without asking the disks themselves: a network share that is out of reach would block.
+    static func volumes(local: Bool) -> [URL] {
+        var list: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo_r_np(&list, MNT_NOWAIT)
+        defer { free(list) }
+        guard count > 0, let list else { return [] }
+        return (0..<Int(count)).compactMap { index in
+            if local, list[index].f_flags & UInt32(MNT_LOCAL) == 0 { return nil }
+            let path = withUnsafePointer(to: list[index].f_mntonname) { $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) } }
+            return path.hasPrefix("/Volumes/") ? URL(fileURLWithPath: path, isDirectory: true) : nil
+        }
     }
 
     static func isCard(_ url: URL) -> Bool {
