@@ -51,10 +51,17 @@ final class Model: ObservableObject {
     private var folders: [String] = []
     @Published private var foldersOf: URL?  // the drive the client folders were read from
     var namedAt: Date?
+    private let busy = Flag()  // a card is being copied: backups wait
+    lazy var places = [Place(.nas) { [busy] in busy.isSet }, Place(.drive) { [busy] in busy.isSet }]
     private var watching: [String: AnyCancellable] = [:]
 
     var client: String { Folders.client(customer, existing: folders) }
     var project: String { Folders.event(event, day: day) }
+    /// The event folder, once something was copied to it.
+    var projectFolder: URL? {
+        guard ready, let folder = drive?.appendingPathComponent(client).appendingPathComponent(project) else { return nil }
+        return FileManager.default.fileExists(atPath: folder.path) ? folder : nil
+    }
     var ready: Bool { drive != nil && foldersOf == drive && !client.isEmpty && !Folders.clean(event).isEmpty }
 
     /// Cards that can be copied now.
@@ -83,6 +90,7 @@ final class Model: ObservableObject {
         }
         center.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] _ in self?.refresh() }
         refresh()
+        places.forEach { $0.run() }  // continue what was open when the app was quit
     }
 
     func refresh() {
@@ -211,7 +219,7 @@ final class Model: ObservableObject {
         }
         customer = client
         for (key, value) in ["customer": customer, "event": event, "day": day] as [String: Any] { UserDefaults.standard.set(value, forKey: key) }
-        card.problem = nil; remember(card); card.copying = true; card.done = 0; card.total = max(1, need); card.speed = 0; card.stopFlag.isSet = false
+        card.problem = nil; remember(card); card.copying = true; busy.isSet = true; card.done = 0; card.total = max(1, need); card.speed = 0; card.stopFlag.isSet = false
         let awake = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiated], reason: "Copying a card")
         DispatchQueue.global(qos: .userInitiated).async {
             var shown = Date()
@@ -229,6 +237,8 @@ final class Model: ObservableObject {
             DispatchQueue.main.async {
                 ProcessInfo.processInfo.endActivity(awake)
                 card.copying = false
+                self.busy.isSet = self.cards.contains(where: \.copying)
+                if FileManager.default.fileExists(atPath: project.path) { self.places.forEach { $0.add(project) } }
                 if !failures.isEmpty { card.problem = failures.joined(separator: "\n") }
                 self.refresh()
                 NSSound(named: failures.isEmpty ? "Glass" : "Basso")?.play()
@@ -341,13 +351,29 @@ enum Main {
     static func main() {
         let arguments = CommandLine.arguments
         // test entry points: --copy <card> <folder> and --status <card>
-        if arguments.count >= 3, ["--copy", "--status", "--folders", "--name", "--whois", "--find", "--both"].contains(arguments[1]) { exit(commandLine(arguments)) }
+        if arguments.count >= 3, ["--copy", "--status", "--folders", "--name", "--whois", "--find", "--both", "--backup"].contains(arguments[1]) { exit(commandLine(arguments)) }
         if arguments.count == 3, arguments[1] == "--icons" { do { try CardIcon.sheet(to: arguments[2]); exit(0) } catch { print(error); exit(1) } }
+        if arguments.count >= 3, arguments[1] == "--panel" { panel(to: arguments[2]); exit(0) }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
         withExtendedLifetime(delegate) { app.run() }
+    }
+
+    /// Test mode: draws the panel into a picture after a few seconds, also while the screen is off.
+    static func panel(to path: String) {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let model = Model()
+        let window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+        let view = NSHostingView(rootView: MainView(model: model).background(Color(nsColor: .windowBackgroundColor)))
+        window.contentView = view
+        model.start()
+        RunLoop.main.run(until: Date().addingTimeInterval(8))
+        view.setFrameSize(view.fittingSize); view.layoutSubtreeIfNeeded()
+        guard let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: image)
+        try? image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
     }
 
     static func commandLine(_ arguments: [String]) -> Int32 {
@@ -368,6 +394,14 @@ enum Main {
                 } catch { print("ERROR \(error.localizedDescription)"); failed = true }
             }
             return failed ? 1 : 0
+        }
+        if arguments[1] == "--backup" {
+            // <nas|drive> <folder> <event folder>
+            let place = Place(Place.Kind(rawValue: arguments[2])!) { false }
+            let left = place.save([arguments[4]], to: URL(fileURLWithPath: arguments[3]), stop: Flag()).isEmpty
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            print("saved \(place.saved) of \(place.files) \(place.problem ?? "")")
+            return left ? 1 : 0
         }
         if arguments[1] == "--find" {
             for row in HistoryRow.search(arguments[2]) { print("\(row.file) from \(row.from): \(row.now)") }

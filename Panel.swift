@@ -141,6 +141,31 @@ struct CardTile: View {
     }
 }
 
+/// A second copy on the NAS or in Google Drive, made in the background.
+struct PlaceTile: View {
+    @ObservedObject var place: Place
+    @ObservedObject var model: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: place.symbol).foregroundStyle(place.on ? Color.accentColor : .secondary)
+                Text(place.name).font(.callout.weight(.medium)).lineLimit(1)
+                Spacer(minLength: 0)
+                Toggle(place.name, isOn: Binding(get: { place.on }, set: { place.turn($0, project: model.projectFolder) }))
+                    .toggleStyle(.switch).controlSize(.mini).labelsHidden().help("Also save every event here")
+            }
+            if place.on, place.running, place.total > 0 { ProgressView(value: place.progress).controlSize(.small) }
+            Text(place.status).font(.caption).foregroundStyle(place.on && place.problem != nil ? .orange : .secondary).monospacedDigit()
+                .lineLimit(2).fixedSize(horizontal: false, vertical: true).help(place.folder?.path ?? "")
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .contextMenu { Button("Choose folder…") { place.choose() } }
+    }
+}
+
 struct FindView: View {
     @Binding var shown: Bool
     @State var text = ""
@@ -189,6 +214,7 @@ struct MainView: View {
             destination
             cards
             if !model.pending.isEmpty { copyButton }
+            HStack(spacing: 10) { ForEach(model.places) { PlaceTile(place: $0, model: model) } }.fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -199,6 +225,7 @@ struct MainView: View {
             Text(model.summary).font(.callout).foregroundStyle(.secondary).monospacedDigit()
             Menu {
                 Button("Find a file…") { finding = true }
+                ForEach(model.places) { place in Button("\(place.name) folder…") { place.choose() } }
                 Toggle("Open at login", isOn: Binding(get: { atLogin }, set: { on in
                     try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
                     atLogin = SMAppService.mainApp.status == .enabled

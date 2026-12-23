@@ -3,7 +3,7 @@
 set -e
 bin="$(cd "$(dirname "$0")" && pwd)/build/Card Safe.app/Contents/MacOS/CardSafe"
 t=$(mktemp -d); export CARDSAFE_HOME="$t/home"
-cleanup() { for v in CSCARD CSZOOM CSDRIVE CSTINY CSNEW; do hdiutil detach -quiet -force /Volumes/$v 2>/dev/null || true; done }
+cleanup() { for v in CSCARD CSZOOM CSDRIVE CSTINY CSNEW CSNAS; do hdiutil detach -quiet -force /Volumes/$v 2>/dev/null || true; done }
 trap cleanup EXIT
 mk() { hdiutil create -quiet -size $2 -fs "$3" -volname $1 "$t/$1.dmg"; hdiutil attach -quiet -nobrowse "$t/$1.dmg"; }
 mk CSCARD 300m ExFAT; mk CSZOOM 60m ExFAT; mk CSDRIVE 500m APFS; mk CSTINY 40m ExFAT
@@ -39,6 +39,16 @@ rm -rf /Volumes/CSTINY/both 2>/dev/null || true
 # a freshly formatted card is empty; a stick with client folders is a drive
 mk CSNEW 30m ExFAT; want "$("$bin" --status /Volumes/CSNEW)" "card true files 0" "recognises a freshly formatted card"
 mkdir /Volumes/CSNEW/01_Kunde; want "$("$bin" --status /Volumes/CSNEW)" "card false" "a stick with client folders is a drive"
+# second copy of an event: camera folders only, verified, continues, never overwrites
+hdiutil create -quiet -size 30g -type SPARSE -fs APFS -volname CSNAS "$t/CSNAS"; hdiutil attach -quiet -nobrowse "$t/CSNAS.sparseimage"
+e=$t/01_Kunde/20261223_x; n=/Volumes/CSNAS/Footage; mkdir -p $e/Wide/108_PANA $e/Audio $e/Exports $n
+head -c 20000000 /dev/urandom > $e/Wide/108_PANA/P1.MOV; head -c 3000000 /dev/urandom > $e/Audio/a.WAV; echo x > $e/Exports/film.mp4
+want "$("$bin" --backup nas $n $e)" "saved 2 of 2" "saves an event to the NAS"
+cmp $e/Wide/108_PANA/P1.MOV $n/01_Kunde/20261223_x/Wide/108_PANA/P1.MOV && [[ ! -e $n/01_Kunde/20261223_x/Exports ]] && echo "ok   second copy identical, exports left out"
+m=$(stat -f %i $n/01_Kunde/20261223_x/Audio/a.WAV); head -c 3000000 /dev/urandom > $e/Audio/b.WAV; rm $n/01_Kunde/20261223_x/Wide/108_PANA/P1.MOV
+want "$("$bin" --backup nas $n $e)" "saved 3 of 3" "adds new and missing files"
+want "$(stat -f %i $n/01_Kunde/20261223_x/Audio/a.WAV)" "$m" "leaves saved files alone"
+want "$("$bin" --backup nas /Volumes/CSGONE/Footage $e || true)" "saved 0 of 0 The NAS can't be reached" "NAS out of reach is reported"
 f() { TZ=Europe/Berlin "$bin" --folders "$@"; }
 have=(01_Siemens 02_Plutoo.ofc 03_kraftschluck 20261218_Mauss 99_Editing Cache)
 want "$(f plutoo.ofc 2026-12-24T03:30:00+01:00 Pacha $have)" "02_Plutoo.ofc/20261223_Pacha" "finds client, 3:30 belongs to the night before"
