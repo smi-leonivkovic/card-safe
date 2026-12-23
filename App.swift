@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 
-let roles = ["Wide", "Tele", "Moving", "DJI", "Audio", "Photos"]
 let gigabytes: (Int64) -> String = { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
 
 final class Card: ObservableObject, Identifiable {
@@ -38,16 +37,15 @@ final class Model: ObservableObject {
     @Published var drive: URL? { didSet { loadCustomers(); if let drive { UserDefaults.standard.set(drive.lastPathComponent, forKey: "drive") } } }
     @Published var customers: [String] = []
     @Published var customer = UserDefaults.standard.string(forKey: "customer") ?? ""
-    @Published var event = ""
+    @Published var event = UserDefaults.standard.string(forKey: "event") ?? ""
+    @Published var day = (UserDefaults.standard.object(forKey: "day") as? Date) ?? Folders.eventDay(Date())
+    private var folders: [String] = []
     var onCard: (() -> Void)?
-    private let day: String = { let f = DateFormatter(); f.dateFormat = "yyyyMMdd"; return f.string(from: Date()) }()
+    var namedAt: Date?
 
-    var project: String { day + "_" + clean(event) }
-    var ready: Bool { drive != nil && !clean(customer).isEmpty && !clean(event).isEmpty }
-    private func clean(_ text: String) -> String {
-        let name = text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
-        return name.hasPrefix(".") ? "" : name
-    }
+    var client: String { Folders.client(customer, existing: folders) }
+    var project: String { Folders.event(event, day: day) }
+    var ready: Bool { drive != nil && !client.isEmpty && !Folders.clean(event).isEmpty }
 
     func start() {
         let center = NSWorkspace.shared.notificationCenter
@@ -75,6 +73,7 @@ final class Model: ObservableObject {
     private func update(_ found: [URL], _ drives: [URL]) {
         cards.removeAll { card in !card.copying && !found.contains(card.url) }
         self.drives = drives
+        loadCustomers()
         if drive.map({ !drives.contains($0) }) ?? true {
             let saved = UserDefaults.standard.string(forKey: "drive")
             drive = drives.first { $0.lastPathComponent == saved } ?? drives.first { $0.lastPathComponent.contains("Enclosure") } ?? drives.first
@@ -86,9 +85,8 @@ final class Model: ObservableObject {
     }
 
     private func loadCustomers() {
-        guard let drive else { customers = []; return }
-        customers = ((try? FileManager.default.contentsOfDirectory(at: drive, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles)) ?? [])
-            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }.map(\.lastPathComponent).sorted()
+        folders = drive.flatMap { try? FileManager.default.contentsOfDirectory(atPath: $0.path) }?.filter { !$0.hasPrefix(".") }.sorted() ?? []
+        customers = folders.filter { Folders.number($0).map { $0 < 90 } ?? false }
     }
 
     func check(_ card: Card, first: Bool) {
@@ -111,11 +109,22 @@ final class Model: ObservableObject {
                 switch result {
                 case .success(let (files, open, missing)):
                     card.files = files; card.open = open; card.driveMissing = missing
-                    if first { card.role = self.guessRole(files, name: card.name) }
+                    if first { card.role = self.guessRole(files, name: card.name); self.suggestDay(open) }
                 case .failure(let error): card.problem = error.localizedDescription
                 }
             }
         }
+    }
+
+    /// Takes the date from the newest uncopied recording. A different day means a different event.
+    private func suggestDay(_ open: [CardFile]) {
+        guard !cards.contains(where: \.copying), let last = open.map(\.modified).max() else { return }
+        let found = Folders.eventDay(last)
+        guard found != day else { return }
+        // two cards of one night can disagree: keep the day for 12 hours after the event was named
+        if let namedAt, Date().timeIntervalSince(namedAt) < 12 * 3600 { return }
+        day = found
+        event = ""
     }
 
     private func guessRole(_ files: [CardFile], name: String) -> String {
@@ -129,7 +138,11 @@ final class Model: ObservableObject {
     func copy(_ card: Card) {
         guard ready, let drive, !card.copying else { return }
         // two cards in one folder is fine: same names with other content get a number
-        let project = drive.appendingPathComponent(clean(customer)).appendingPathComponent(self.project)
+        let project = drive.appendingPathComponent(client).appendingPathComponent(self.project)
+        if (try? FileManager.default.destinationOfSymbolicLink(atPath: project.deletingLastPathComponent().path)) != nil {
+            card.problem = "\(client) is only a link to another drive. Pick that drive under Copy to."
+            return
+        }
         let folder = project.appendingPathComponent(card.role)
         let todo = card.open, driveID = Engine.uuid(drive)
         let need = todo.reduce(0) { $0 + $1.size }
@@ -139,7 +152,8 @@ final class Model: ObservableObject {
             card.problem = "Not enough space on \(drive.lastPathComponent): \(gigabytes(need)) needed, \(gigabytes(Int64(free) - running)) free."
             return
         }
-        UserDefaults.standard.set(customer, forKey: "customer")
+        customer = client
+        for (key, value) in ["customer": customer, "event": event, "day": day] as [String: Any] { UserDefaults.standard.set(value, forKey: key) }
         card.problem = nil; card.copying = true; card.done = 0; card.total = max(1, need); card.speed = 0; card.stopFlag.isSet = false
         let awake = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiated], reason: "Copying a card")
         DispatchQueue.global(qos: .userInitiated).async {
@@ -152,7 +166,7 @@ final class Model: ObservableObject {
                     do {
                         // never create folders on the system disk when the drive is gone
                         guard Engine.uuid(drive) == driveID, !driveID.isEmpty else { throw CopyError(message: "\(drive.lastPathComponent) is disconnected.") }
-                        try FileManager.default.createDirectory(at: project.appendingPathComponent("Exports"), withIntermediateDirectories: true)
+                        try Folders.create(project)
                         try Engine.copy(file, to: folder, cancelled: { card.stopFlag.isSet }) { count in
                             moved += count
                             if Date().timeIntervalSince(shown) > 0.5 {
@@ -208,7 +222,7 @@ struct CardView: View {
                     Button("Stop") { card.stopFlag.isSet = true }
                 } else {
                     if !card.open.isEmpty {
-                        Picker("Folder", selection: $card.role) { ForEach(roles, id: \.self) { Text($0) } }.frame(width: 170)
+                        Picker("Folder", selection: $card.role) { ForEach(Folders.cameras, id: \.self) { Text($0) } }.frame(width: 170)
                         Button("Copy \(card.open.count) files") { model.copy(card) }.buttonStyle(.borderedProminent).disabled(!model.ready || card.checking)
                     }
                     Spacer()
@@ -252,13 +266,14 @@ struct MainView: View {
                     ForEach(model.drives, id: \.self) { Text($0.lastPathComponent).tag(URL?.some($0)) }
                 }
                 HStack {
-                    TextField("Customer", text: $model.customer, prompt: Text("Pick or type a new one"))
+                    TextField("Client", text: $model.customer, prompt: Text("Pick or type a new one"))
                     Menu("") { ForEach(model.customers, id: \.self) { name in Button(name) { model.customer = name } } }.frame(width: 30)
                 }
-                TextField("Event", text: $model.event, prompt: Text("e.g. Pacha"))
+                TextField("Event", text: Binding(get: { model.event }, set: { model.event = $0; model.namedAt = $0.isEmpty ? nil : Date() }), prompt: Text("e.g. Pacha"))
+                DatePicker("Recorded on", selection: Binding(get: { model.day }, set: { model.day = $0; model.namedAt = Date() }), displayedComponents: .date)
             }
             if let drive = model.drive, model.ready {
-                Text("\(drive.lastPathComponent) / \(model.customer) / \(model.project)").font(.caption).foregroundStyle(.secondary)
+                Text("\(drive.lastPathComponent) / \(model.client) / \(model.project)").font(.caption).foregroundStyle(.secondary)
             }
             if model.cards.isEmpty { Text("Plug in a card.").foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(20) }
             ScrollView { VStack(spacing: 10) { ForEach(model.cards) { CardView(card: $0, model: model) } } }
@@ -303,7 +318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var step = 0
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [model] _ in
             guard let card = model.cards.first(where: { $0.name == cardName }) else { return }
-            if step == 0, !card.checking { model.event = "Test"; step = 1 }
+            if step == 0, !card.checking { model.event = "Test"; model.namedAt = Date(); step = 1 }
             else if step == 1 { picture("1-new"); model.copy(card); step = 2 }
             else if step == 2, card.done > card.total / 3 { picture("2-copying"); step = 3 }
             else if step >= 2, !card.copying, !card.checking { step += 1; if step > 6 { picture("3-done"); NSApp.terminate(nil) } }
@@ -329,7 +344,7 @@ enum Main {
     static func main() {
         let arguments = CommandLine.arguments
         // test entry points: --copy <card> <folder> and --status <card>
-        if arguments.count >= 3, ["--copy", "--status"].contains(arguments[1]) { exit(commandLine(arguments)) }
+        if arguments.count >= 3, ["--copy", "--status", "--folders"].contains(arguments[1]) { exit(commandLine(arguments)) }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
@@ -338,6 +353,12 @@ enum Main {
     }
 
     static func commandLine(_ arguments: [String]) -> Int32 {
+        if arguments[1] == "--folders" {
+            // <typed client> <ISO time of last recording> <event> <existing folders...>
+            guard arguments.count > 4, let last = ISO8601DateFormatter().date(from: arguments[3]) else { return 1 }
+            print(Folders.client(arguments[2], existing: Array(arguments.dropFirst(5))) + "/" + Folders.event(arguments[4], day: Folders.eventDay(last)))
+            return 0
+        }
         do {
             let card = URL(fileURLWithPath: arguments[2])
             let files = try Engine.files(on: card)

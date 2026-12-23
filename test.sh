@@ -28,3 +28,9 @@ hdiutil detach -quiet /Volumes/CSDRIVE; want "$("$bin" --status $c)" "safe 0 mis
 want "$("$bin" --copy $c /Volumes/CSTINY/y || true)" "missing 4" "known files wait for their drive"
 rm -r "$CARDSAFE_HOME"; want "$("$bin" --copy $c /Volumes/CSTINY/y || true)" "ERROR" "full drive reports an error"
 [[ -z "$(find /Volumes/CSTINY -name '*.part')" ]] && echo "ok   no half files left"
+f() { TZ=Europe/Berlin "$bin" --folders "$@"; }
+have=(01_Siemens 02_Plutoo.ofc 03_kraftschluck 20261218_Mauss 99_Editing Cache)
+want "$(f plutoo.ofc 2026-12-24T03:30:00+01:00 Pacha $have)" "02_Plutoo.ofc/20261223_Pacha" "finds client, 3:30 belongs to the night before"
+want "$(f 02_Plutoo.ofc 2026-12-23T23:10:00+01:00 Pacha $have)" "02_Plutoo.ofc/20261223_Pacha" "same folder before midnight"
+want "$(f 'Neuer Kunde' 2026-12-23T15:00:00+01:00 a/b $have)" "04_Neuer Kunde/20261223_a-b" "new client gets the next number"
+want "$(f Erster 2027-01-01T04:00:00+01:00 NYE)" "01_Erster/20261231_NYE" "empty drive, new year's night"
