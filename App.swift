@@ -2,7 +2,10 @@ import AppKit
 import Combine
 import SwiftUI
 
-let gigabytes: (Int64) -> String = { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
+let gigabytes: (Int64) -> String = { bytes in
+    let format = ByteCountFormatter(); format.countStyle = .file; format.allowsNonnumericFormatting = false  // "0 KB", not "Zero KB"
+    return format.string(fromByteCount: bytes)
+}
 
 final class Card: ObservableObject, Identifiable {
     let url: URL
@@ -56,6 +59,9 @@ final class Model: ObservableObject {
     private let busy = Flag()  // a card is being copied: backups wait
     lazy var places = [Place(.nas) { [busy] in busy.isSet }, Place(.drive) { [busy] in busy.isSet }]
     let jobs = Jobs()  // copies and uploads started outside the app (cardsafe-job)
+    let nas = NAS()    // the office NAS through the rclone mount ~/NAS
+    /// Transfers to show: the NAS mount's upload queue first, then cardsafe-job jobs.
+    var transfers: [Job] { (nas.queue.map { [$0] } ?? []) + jobs.list }
     private var watching: [String: AnyCancellable] = [:]
     private var started = false
     var onArrival: () -> Void = {}
@@ -116,6 +122,8 @@ final class Model: ObservableObject {
         places.forEach { $0.run() }  // continue what was open when the app was quit
         watching["jobs"] = jobs.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         jobs.start()
+        watching["nas"] = nas.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        nas.start()
     }
 
     func refresh() {
@@ -366,7 +374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let progress = total > 0 ? done / total : 0
         if !copying.isEmpty, cards.count == 1 { text = " \(Int(min(99, progress * 100)))%" }
         // copies and uploads outside the app show as one more card, after the real ones
-        let jobs = model.jobs.list.filter { $0.running || $0.failed }, running = jobs.filter(\.running)
+        let jobs = model.transfers.filter { $0.running || $0.failed }, running = jobs.filter(\.running)
         let jobDone = running.reduce(0.0) { $0 + Double($1.done ?? 0) }, jobTotal = running.reduce(0.0) { $0 + Double($1.total ?? 0) }
         let jobProgress = jobTotal > 0 ? jobDone / jobTotal : 0
         let jobState: CardIcon.State? = jobs.contains(where: \.failed) ? .problem : running.isEmpty ? nil : .copying
@@ -430,6 +438,15 @@ enum Main {
         let arguments = CommandLine.arguments
         // test entry points: --copy <card> <folder> and --status <card>
         if arguments.count >= 3, ["--copy", "--status", "--folders", "--name", "--whois", "--find", "--both", "--backup", "--unsaved"].contains(arguments[1]) { exit(commandLine(arguments)) }
+        if arguments.count == 2, arguments[1] == "--nas" {
+            // what the NAS section shows; asks the NAS itself on the first poll
+            let nas = NAS(); nas.poll()
+            RunLoop.main.run(until: Date().addingTimeInterval(4))
+            print(nas.status); if let queue = nas.queue { print("\(queue.title) | \(queue.status)") }
+            exit(nas.state == .connected ? 0 : 1)
+        }
+        if arguments.count == 4, arguments[1] == "--nas-copy" { let nas = NAS(); nas.copy(URL(fileURLWithPath: arguments[2]), to: arguments[3]); print(nas.problem ?? "started"); exit(nas.problem == nil ? 0 : 1) }
+        if arguments.count == 4, arguments[1] == "--nas-path" { print(NAS.relative(arguments[2], in: arguments[3]) ?? "outside"); exit(0) }
         if arguments.count == 2, arguments[1] == "--jobs" { for job in Jobs.load() { print("\(job.title) | \(job.running ? "running" : job.failed ? "failed" : job.state) | \(job.status)") }; exit(0) }
         if arguments.count == 3, arguments[1] == "--icons" { do { try CardIcon.sheet(to: arguments[2]); exit(0) } catch { print(error); exit(1) } }
         if arguments.count >= 3, arguments[1] == "--panel" { panel(to: arguments[2]); exit(0) }

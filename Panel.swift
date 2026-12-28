@@ -174,6 +174,37 @@ struct PlaceTile: View {
     }
 }
 
+/// The office NAS: connection, free space, open it, copy something to it.
+struct NASTile: View {
+    @ObservedObject var nas: NAS
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "server.rack").foregroundStyle(tint)
+                Text("SMI NAS").font(.callout.weight(.medium))
+                Spacer(minLength: 0)
+                Button("Copy to NAS…") { nas.copyTo() }.controlSize(.small).disabled(nas.state != .connected)
+                    .help("Copies folders or files to the NAS with progress below. Use this for footage, not Finder.")
+                Button("Open") { nas.open() }.controlSize(.small).help(nas.mount.path)
+                Menu {
+                    Button("Restart connection") { nas.restart() }
+                    Button("Show log") { NSWorkspace.shared.open(nas.log) }
+                } label: { Image(systemName: "ellipsis") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("More for the NAS")
+            }
+            Text(nas.status).font(.caption).foregroundStyle(nas.state == .connected ? (nas.low ? .orange : .secondary) : .orange)
+                .monospacedDigit().fixedSize(horizontal: false, vertical: true)
+            if let problem = nas.problem { Text(problem).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var tint: Color { nas.state == .connected ? .green : nas.state == .checking ? .secondary : .orange }
+}
+
 /// A copy or upload that runs outside the app, reported through `cardsafe-job`.
 struct JobTile: View {
     let job: Job
@@ -262,10 +293,11 @@ struct MainView: View {
             destination
             cards
             if !model.pending.isEmpty { copyButton }
-            if !model.jobs.list.isEmpty {
+            NASTile(nas: model.nas)
+            if !model.transfers.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Transfers").font(.caption).foregroundStyle(.secondary)
-                    ForEach(model.jobs.list) { JobTile(job: $0, jobs: model.jobs) }
+                    ForEach(model.transfers) { JobTile(job: $0, jobs: model.jobs) }
                 }
             }
             HStack(spacing: 10) { ForEach(model.places) { PlaceTile(place: $0, model: model) } }.fixedSize(horizontal: false, vertical: true)

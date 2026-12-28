@@ -77,5 +77,10 @@ if command -v rclone >/dev/null; then
 fi
 "$job" --id bad --title "Broken" -- sh -c 'echo nope >&2; exit 3' || true
 want "$("$bin" --jobs)" "Broken | failed | Ended with code 3" "failed command is reported"
-"$job" --id long --title "Long" -- sleep 30 & sleep 1; kill -9 $!; sleep 0.5
+"$job" --detach --id long --title "Long" -- sleep 30; sleep 1; want "$("$bin" --jobs)" "Long | running" "detached job keeps running"
+pkill -9 -f "cardsafe-job --detach --id long"; sleep 0.5
 want "$("$bin" --jobs)" "Long | failed | Stopped" "killed job shows as stopped"
+# the NAS section: paths inside the mount become paths inside the share
+want "$("$bin" --nas-path /Users/x/NAS /Users/x/NAS)" "" "top of the NAS is the share"
+want "$("$bin" --nas-path "/Users/x/NAS/99_Cold Storage/a" /Users/x/NAS)" "99_Cold Storage/a" "folder inside the NAS"
+want "$("$bin" --nas-path /Users/x/NASX/a /Users/x/NAS)" "outside" "a look-alike folder is outside"

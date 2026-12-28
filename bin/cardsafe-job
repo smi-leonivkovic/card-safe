@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Runs a copy or upload and shows it in Card Safe's menu bar and panel.
 
-    cardsafe-job [--title T] [--id ID] [--log FILE] [--from SRC] [--to DST] -- <command ...>
+    cardsafe-job [--detach] [--title T] [--id ID] [--log FILE] [--from SRC] [--to DST] -- <command ...>
 
-rclone commands get JSON stats added, so Card Safe shows bytes, speed and time left; rclone's own
+--detach runs it in its own session, so closing the terminal or the tool that started it doesn't stop it.
+The Mac stays awake (caffeinate) while a job runs. rclone commands get JSON stats added, so Card Safe shows bytes, speed and time left; rclone's own
 --log-file, --stats-one-line and --stats are taken over by this wrapper. Any other command shows as
 running until it ends. Status goes to ~/Library/Application Support/Card Safe/jobs/<id>.json
 (CARDSAFE_HOME overrides the folder). Start it with nohup to keep it running after the terminal closes.
@@ -24,6 +25,8 @@ def parse(argv):
     head, command = rest[:cut], rest[cut + 1:]
     while head:
         key = head.pop(0)
+        if key == "--detach":
+            opts["detach"] = True; continue
         if key not in ("--title", "--id", "--log", "--from", "--to") or not head:
             sys.exit(f"unknown option {key}")
         opts[key[2:]] = head.pop(0)
@@ -51,8 +54,21 @@ def rclone_setup(command, opts):
     opts.setdefault("to", positional[1] if len(positional) > 1 else None)
     return out + ["--use-json-log", "--stats", "5s", "--stats-log-level", "NOTICE"]
 
+def detach():
+    """Double fork into a new session: no terminal, shell or process group can take the job down with it."""
+    if os.fork() > 0:
+        os._exit(0)
+    os.setsid()
+    if os.fork() > 0:
+        os._exit(0)
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+
 def main():
     opts, command = parse(sys.argv[1:])
+    if opts.get("detach"):
+        detach()
     # rclone may come after a launcher such as caffeinate or nice
     at = next((i for i, a in enumerate(command) if os.path.basename(a) == "rclone"), None)
     is_rclone = at is not None
@@ -77,6 +93,8 @@ def main():
     log = open(log_path, "a", buffering=1)
     child = subprocess.Popen(command, stdout=subprocess.DEVNULL if is_rclone else log, stderr=subprocess.PIPE, text=True, errors="replace")
     stopping = []
+    # keeps the Mac awake (also on battery for idle sleep) until this job ends
+    awake = subprocess.Popen(["/usr/bin/caffeinate", "-ims", "-w", str(os.getpid())], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def stop(signum, _frame):
         stopping.append(signum)
@@ -87,6 +105,7 @@ def main():
 
     last_error = None
     last_logged = [0.0]
+    window = []
     for line in child.stderr:
         if not is_rclone:
             log.write(line); continue
@@ -96,7 +115,14 @@ def main():
             log.write(line); continue
         stats = entry.get("stats")
         if stats:
-            job.update(done=int(stats.get("bytes", 0)), total=int(stats.get("totalBytes", 0)), speed=float(stats.get("speed", 0)),
+            # rclone's own speed figure jumps around with chunked uploads: measure over the last two minutes instead
+            now, sent = time.time(), int(stats.get("bytes", 0))
+            window.append((now, sent))
+            while len(window) > 2 and now - window[0][0] > 120:
+                window.pop(0)
+            span = now - window[0][0]
+            speed = (sent - window[0][1]) / span if span >= 20 else float(stats.get("speed", 0))
+            job.update(done=sent, total=int(stats.get("totalBytes", 0)), speed=max(0.0, speed),
                        files=stats.get("totalTransfers"), filesDone=stats.get("transfers"), errors=stats.get("errors"))
             write()
             if time.time() - last_logged[0] < 60:
