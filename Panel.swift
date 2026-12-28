@@ -174,6 +174,45 @@ struct PlaceTile: View {
     }
 }
 
+/// A copy or upload that runs outside the app, reported through `cardsafe-job`.
+struct JobTile: View {
+    let job: Job
+    let jobs: Jobs
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: icon).foregroundStyle(tint)
+                Text(job.title).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                if !job.running {
+                    Button { jobs.dismiss(job) } label: { Image(systemName: "xmark").foregroundStyle(.secondary).frame(width: 18, height: 18).contentShape(Rectangle()) }
+                        .buttonStyle(.plain).help("Hide this transfer").accessibilityLabel("Hide this transfer")
+                }
+            }
+            if job.running, (job.total ?? 0) > 0 { ProgressView(value: job.progress).controlSize(.small) }
+            Text(job.status).font(.caption).foregroundStyle(job.failed ? .orange : .secondary).monospacedDigit()
+                .lineLimit(3).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            if job.running, let problem = job.problem {
+                Text("Last error, retrying: \(problem)").font(.caption2).foregroundStyle(.orange).lineLimit(2).help(problem)
+            }
+            if let to = job.to { Label(to, systemImage: "arrow.right").font(.caption2).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle).help(to) }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .contextMenu {
+            if let log = job.log { Button("Show log") { NSWorkspace.shared.open(URL(fileURLWithPath: log)) } }
+            if !job.running { Button("Hide") { jobs.dismiss(job) } }
+        }
+    }
+
+    private var icon: String {
+        job.failed ? "exclamationmark.triangle" : job.state == "done" ? "checkmark.circle" : (job.to ?? "").contains(":") ? "icloud.and.arrow.up" : "arrow.right.doc.on.clipboard"
+    }
+    private var tint: Color { job.failed ? .orange : job.state == "done" ? .green : .accentColor }
+}
+
 struct FindView: View {
     @Binding var shown: Bool
     @State var text = ""
@@ -223,6 +262,12 @@ struct MainView: View {
             destination
             cards
             if !model.pending.isEmpty { copyButton }
+            if !model.jobs.list.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Transfers").font(.caption).foregroundStyle(.secondary)
+                    ForEach(model.jobs.list) { JobTile(job: $0, jobs: model.jobs) }
+                }
+            }
             HStack(spacing: 10) { ForEach(model.places) { PlaceTile(place: $0, model: model) } }.fixedSize(horizontal: false, vertical: true)
         }
     }

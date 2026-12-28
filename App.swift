@@ -55,6 +55,7 @@ final class Model: ObservableObject {
     var namedAt: Date?
     private let busy = Flag()  // a card is being copied: backups wait
     lazy var places = [Place(.nas) { [busy] in busy.isSet }, Place(.drive) { [busy] in busy.isSet }]
+    let jobs = Jobs()  // copies and uploads started outside the app (cardsafe-job)
     private var watching: [String: AnyCancellable] = [:]
     private var started = false
     var onArrival: () -> Void = {}
@@ -113,6 +114,8 @@ final class Model: ObservableObject {
         center.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] _ in self?.refresh() }
         refresh()
         places.forEach { $0.run() }  // continue what was open when the app was quit
+        watching["jobs"] = jobs.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        jobs.start()
     }
 
     func refresh() {
@@ -288,6 +291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var notices = Notices()
     private var shown: [String: (state: CardIcon.State, since: Date)] = [:]
     private var frames: Timer?
+    private var jobShown: (state: CardIcon.State, since: Date)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -361,6 +365,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let done = copying.reduce(0.0) { $0 + Double(max(0, $1.done)) }, total = copying.reduce(0.0) { $0 + Double($1.total) }
         let progress = total > 0 ? done / total : 0
         if !copying.isEmpty, cards.count == 1 { text = " \(Int(min(99, progress * 100)))%" }
+        // copies and uploads outside the app show as one more card, after the real ones
+        let jobs = model.jobs.list.filter { $0.running || $0.failed }, running = jobs.filter(\.running)
+        let jobDone = running.reduce(0.0) { $0 + Double($1.done ?? 0) }, jobTotal = running.reduce(0.0) { $0 + Double($1.total ?? 0) }
+        let jobProgress = jobTotal > 0 ? jobDone / jobTotal : 0
+        let jobState: CardIcon.State? = jobs.contains(where: \.failed) ? .problem : running.isEmpty ? nil : .copying
+        if cards.isEmpty, let jobState {
+            tip = jobState == .problem ? "A transfer stopped. Click to see it." : running.map { "\($0.title): \($0.status)" }.joined(separator: "\n")
+            if jobState == .copying, jobTotal > 0 { text = " \(Int(min(99, jobProgress * 100)))%" }
+        }
 
         let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         shown = Dictionary(uniqueKeysWithValues: cards.map { card in
@@ -368,9 +381,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return (card.id, old?.state == card.state ? old! : (card.state, Date()))
         })
         // two small cards at most, cards with footage first: macOS hides an icon that gets too wide
-        let icons = (cards.filter { $0.state != .empty } + cards.filter { $0.state == .empty }).prefix(2).map { card in
+        if let jobState, jobShown?.state != jobState { jobShown = (jobState, Date()) }
+        var icons = (cards.filter { $0.state != .empty } + cards.filter { $0.state == .empty }).prefix(2).map { card in
             CardIcon.Look(state: card.state, age: still ? (card.copying ? 0.6 : 5) : Date().timeIntervalSince(shown[card.id]!.since), progress: card.progress,
                           arrival: still ? 5 : Date().timeIntervalSince(card.born))
+        }
+        if let jobState, icons.count < 2 {
+            icons.append(CardIcon.Look(state: jobState, age: still ? 0.6 : Date().timeIntervalSince(jobShown!.since), progress: jobProgress))
         }
         let moving = !still && icons.contains { CardIcon.moves($0.state, age: $0.age) || $0.arrival < CardIcon.dropTime }
         item.button?.image = CardIcon.image(icons.isEmpty ? [CardIcon.Look(state: .empty)] : Array(icons))
@@ -413,6 +430,7 @@ enum Main {
         let arguments = CommandLine.arguments
         // test entry points: --copy <card> <folder> and --status <card>
         if arguments.count >= 3, ["--copy", "--status", "--folders", "--name", "--whois", "--find", "--both", "--backup", "--unsaved"].contains(arguments[1]) { exit(commandLine(arguments)) }
+        if arguments.count == 2, arguments[1] == "--jobs" { for job in Jobs.load() { print("\(job.title) | \(job.running ? "running" : job.failed ? "failed" : job.state) | \(job.status)") }; exit(0) }
         if arguments.count == 3, arguments[1] == "--icons" { do { try CardIcon.sheet(to: arguments[2]); exit(0) } catch { print(error); exit(1) } }
         if arguments.count >= 3, arguments[1] == "--panel" { panel(to: arguments[2]); exit(0) }
         let app = NSApplication.shared

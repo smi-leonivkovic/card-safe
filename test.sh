@@ -67,3 +67,15 @@ want "$(f Erster 2027-01-01T04:00:00+01:00 NYE)" "01_Erster/20261231_NYE" "empty
 "$bin" --copy $c /Volumes/CSTINY/z/Wide >/dev/null || true; head -c 3000000 /dev/urandom > $c/DCIM/108_PANA/P9.MOV; "$bin" --name $c "SD 1"
 cp $t/old.MOV $c/DCIM/108_PANA/P1.MOV; hdiutil attach -quiet -nobrowse "$t/CSDRIVE.dmg"; "$bin" --copy $c $d >/dev/null; rm $c/DCIM/108_PANA/P1.MOV; "$bin" --name $c "SD 1"
 want "$("$bin" --find 'p1_2 wide')" "P1.MOV from SD 1: Not on any known card" "file is gone after the card was reused"
+# copies and uploads outside the app (cardsafe-job): progress, done, failure, stop
+job="$(dirname "$bin")/../../../../bin/cardsafe-job"; src=$t/jobsrc; mkdir -p $src; head -c 6000000 /dev/urandom > $src/big.bin; for i in 1 2 3 4 5 6; do head -c 100000 /dev/urandom > $src/s$i.bin; done
+if command -v rclone >/dev/null; then
+  "$job" --id up --title "Test upload" -- nice rclone copy $src $t/jobdst --bwlimit 1M --disable copy --log-file $t/rc.log >/dev/null 2>&1 &
+  sleep 3; want "$("$bin" --jobs)" "Test upload | running | " "shows a running rclone job with progress"
+  wait; want "$("$bin" --jobs)" "Test upload | done | Done · 7 files" "rclone job ends as done"
+  cmp $src/big.bin $t/jobdst/big.bin && grep -q "JOB DONE" $t/rc.log && echo "ok   rclone copied, log kept where asked"
+fi
+"$job" --id bad --title "Broken" -- sh -c 'echo nope >&2; exit 3' || true
+want "$("$bin" --jobs)" "Broken | failed | Ended with code 3" "failed command is reported"
+"$job" --id long --title "Long" -- sleep 30 & sleep 1; kill -9 $!; sleep 0.5
+want "$("$bin" --jobs)" "Long | failed | Stopped" "killed job shows as stopped"
